@@ -3,6 +3,8 @@ name = "imgconv"
 version = "0.1.0"
 description = "Convert image files between formats, via a GUI or CLI."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Willem Victor", email = "wimpievictor@gmail.com" }
 ]
