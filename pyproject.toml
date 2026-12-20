@@ -25,6 +25,8 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pylibyear>=0.5.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
@@ -38,3 +40,16 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.ty.environment]
 python-version = "3.14"
+
+[tool.pytest]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]
+
+[tool.coverage.run]
+source = ["imgconv"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if __name__ == .__main__.:"]
