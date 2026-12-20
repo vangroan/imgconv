@@ -23,7 +23,7 @@ def _format_size(num_bytes: int) -> str:
     return f"{size:.1f} GB"
 
 
-class App(ttk.Frame):
+class App(ttk.Frame):  # pragma: no cover - needs a display; not run in CI
     def __init__(self, master: TkinterDnD.Tk, workdir: Path) -> None:
         super().__init__(master, padding=12)
         self.root = master
@@ -213,7 +213,7 @@ class App(ttk.Frame):
         self.status.configure(text=f"Saved {filename}")
 
 
-def main() -> int:
+def main() -> int:  # pragma: no cover - needs a display; not run in CI
     # The temporary directory holds converted files; it is removed when the app exits.
     with tempfile.TemporaryDirectory(prefix="imgconv-") as workdir:
         root = TkinterDnD.Tk()

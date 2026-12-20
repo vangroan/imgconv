@@ -52,4 +52,6 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-exclude_also = ["if __name__ == .__main__.:"]
+# Code that can't run in CI (the tkinter window needs a display) is excluded where it
+# is defined, with `# pragma: no cover - <reason>`. Everything else must be tested.
+fail_under = 100
