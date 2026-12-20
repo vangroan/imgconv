@@ -1,9 +1,10 @@
 """Image format conversion, shared by the GUI and CLI front ends."""
 
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageSequence
 
 
 @dataclass(frozen=True)
@@ -14,17 +15,18 @@ class Format:
     label: str  # human-readable name
     extension: str  # preferred file extension, including the dot
     alpha: bool  # whether the format can store transparency
+    animated: bool = False  # whether Pillow can write multiple frames
 
 
 # Candidate targets in display order; filtered by what this Pillow build can write.
 _CANDIDATES: tuple[Format, ...] = (
-    Format("PNG", "PNG", ".png", alpha=True),
+    Format("PNG", "PNG", ".png", alpha=True, animated=True),
     Format("JPEG", "JPEG", ".jpg", alpha=False),
-    Format("WEBP", "WebP", ".webp", alpha=True),
-    Format("AVIF", "AVIF", ".avif", alpha=True),
-    Format("GIF", "GIF", ".gif", alpha=True),
+    Format("WEBP", "WebP", ".webp", alpha=True, animated=True),
+    Format("AVIF", "AVIF", ".avif", alpha=True, animated=True),
+    Format("GIF", "GIF", ".gif", alpha=True, animated=True),
     Format("BMP", "BMP", ".bmp", alpha=False),
-    Format("TIFF", "TIFF", ".tiff", alpha=True),
+    Format("TIFF", "TIFF", ".tiff", alpha=True, animated=True),
     Format("ICO", "Windows icon", ".ico", alpha=True),
     Format("JPEG2000", "JPEG 2000", ".jp2", alpha=True),
     Format("QOI", "QOI", ".qoi", alpha=True),
@@ -52,10 +54,13 @@ def target_formats(source_format: str | None) -> list[Format]:
 def load_image(path: Path) -> Image.Image:
     """Open an image and read its pixel data fully, so the file is not kept open.
 
+    The file's bytes are held in memory, so the frames of an animated image can
+    still be read after the file is closed.
+
     Raises ``PIL.UnidentifiedImageError`` if the file is not a readable image.
     """
-    with Image.open(path) as image:
-        image.load()
+    image = Image.open(BytesIO(path.read_bytes()))
+    image.load()
     return image
 
 
@@ -71,21 +76,54 @@ def _flatten(image: Image.Image, background: tuple[int, int, int] = (255, 255, 2
     return flat
 
 
+def _fallback_frame(image: Image.Image, fmt: Format) -> Image.Image:
+    """Convert one frame to a mode ``fmt`` is sure to accept."""
+    if fmt.alpha and _has_alpha(image):
+        return image.convert("RGBA")
+    return _flatten(image) if _has_alpha(image) else image.convert("RGB")
+
+
+def _durations(image: Image.Image) -> list[int]:
+    """Return each frame's display time in milliseconds, leaving frame 0 current."""
+    durations = []
+    for frame in ImageSequence.Iterator(image):
+        frame.load()  # some decoders only set "duration" once a frame is loaded
+        durations.append(int(frame.info.get("duration", 0)))
+    image.seek(0)
+    return durations
+
+
 def convert(image: Image.Image, dest: Path, fmt: Format) -> None:
     """Write ``image`` to ``dest`` in format ``fmt``.
 
     The image is saved in its own mode if the format accepts it. Otherwise it is
     converted to RGBA (formats with transparency) or flattened onto white (formats
     without), and saved again.
+
+    If the image has several frames and ``fmt`` can store animations, every frame
+    is written, keeping per-frame durations and the loop count. Otherwise only the
+    current frame is written.
     """
+    if not (fmt.animated and getattr(image, "n_frames", 1) > 1):
+        try:
+            image.save(dest, format=fmt.name)
+            return
+        except OSError, ValueError:
+            dest.unlink(missing_ok=True)  # discard any partially written file
+        _fallback_frame(image, fmt).save(dest, format=fmt.name)
+        return
+
+    # Not every format's writer reads timing from the frames themselves, so pass
+    # durations and the loop count explicitly.
+    options: dict[str, object] = {"save_all": True, "duration": _durations(image)}
+    if "loop" in image.info:
+        options["loop"] = image.info["loop"]
     try:
-        image.save(dest, format=fmt.name)
+        image.save(dest, format=fmt.name, **options)
         return
     except OSError, ValueError:
-        dest.unlink(missing_ok=True)  # discard any partially written file
+        dest.unlink(missing_ok=True)
 
-    if fmt.alpha and _has_alpha(image):
-        fallback = image.convert("RGBA")
-    else:
-        fallback = _flatten(image) if _has_alpha(image) else image.convert("RGB")
-    fallback.save(dest, format=fmt.name)
+    frames = [_fallback_frame(frame, fmt) for frame in ImageSequence.Iterator(image)]
+    image.seek(0)
+    frames[0].save(dest, format=fmt.name, append_images=frames[1:], **options)
