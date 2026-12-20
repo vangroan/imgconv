@@ -14,3 +14,7 @@ wheels/
 
 # Scratch Files
 .scratch/
+
+# Test coverage
+.coverage
+htmlcov/

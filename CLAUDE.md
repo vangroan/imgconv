@@ -24,6 +24,7 @@ uv run imgconv --gui    # run GUI
 uv run ruff format .    # format
 uv run ruff check .     # lint (add --fix to autofix)
 uv run ty check         # type check
+uv run pytest --cov     # run tests with coverage
 
 # dependency freshness (libyears behind), from the locked versions
 uv export --format requirements-txt --no-hashes --all-groups -q -o .scratch/requirements.txt
@@ -35,7 +36,8 @@ uv run libyear text --sort .scratch/requirements.txt
 
 ## Conventions
 
-- Run `ruff format`, `ruff check` and `ty check` before committing; all must pass.
+- Run `ruff format`, `ruff check`, `ty check` and `pytest` before committing; all must pass.
+- Unit tests live in `tests/`; GUI code beyond pure helpers is not unit tested.
 - Prefer the standard library; add third-party dependencies with `uv add` only when needed.
 - Keep conversion logic independent of the GUI/CLI so both front ends share it.
 - Full type hints on all functions.
