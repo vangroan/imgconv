@@ -83,21 +83,33 @@ def _fallback_frame(image: Image.Image, fmt: Format) -> Image.Image:
     return _flatten(image) if _has_alpha(image) else image.convert("RGB")
 
 
+# Source formats whose extra frames are not animation frames.
+_NOT_ANIMATIONS = frozenset({"MPO", "TIFF"})
+
+# The largest loop count libwebp accepts.
+_MAX_LOOP = 65535
+
+
 def _animation_frames(image: Image.Image) -> list[Image.Image]:
-    """Copy out the frames of an animated image, leaving frame 0 current.
+    """Copy out the frames of an animated image, leaving its current frame as it was.
 
     Returns an empty list for still images and for multi-frame files that are not
-    animations (MPO: a camera JPEG plus its embedded preview). An APNG's static
-    default image is not part of its animation, so it is skipped. Reading stops
-    at the first frame that cannot be decoded, e.g. in a truncated file.
+    animations: MPO (a camera JPEG plus its embedded preview) and TIFF (pages of a
+    document or an image stack, with no timing). An APNG's static default image is
+    not part of its animation, so it is skipped. Reading stops at the first frame
+    that cannot be decoded, e.g. in a truncated file.
     """
-    if image.format == "MPO":
+    if image.format in _NOT_ANIMATIONS:
         return []
     frames: list[Image.Image] = []
+    current = image.tell()
     try:
         if not getattr(image, "is_animated", False):
             return []
-        index = 1 if image.info.get("default_image") else 0
+        # Some formats number their frames from 1 (PSD: frame 0 is not a layer).
+        index = getattr(image, "_min_frame", 0)
+        if image.info.get("default_image"):
+            index += 1
         while True:
             image.seek(index)
             frames.append(image.copy())  # copy() loads the frame and keeps its info
@@ -105,7 +117,9 @@ def _animation_frames(image: Image.Image) -> list[Image.Image]:
     except EOFError, OSError:
         pass  # past the last frame, or a damaged one
     finally:
-        image.seek(0)
+        # Seek only if needed: a PSD without layers can't seek to its own frame.
+        if image.tell() != current:
+            image.seek(current)
     return frames
 
 
@@ -128,15 +142,19 @@ def _loop_options(plays: int, fmt: Format) -> dict[str, int]:
         if plays == 1:
             return {}  # no loop count: play once
         return {"loop": 0 if plays == 0 else plays - 1}
-    return {"loop": plays}
+    return {"loop": min(plays, _MAX_LOOP)}  # past the limit, WebP fails to save
 
 
 def _save_still(image: Image.Image, dest: Path, fmt: Format) -> None:
-    """Save the current frame, converting its mode if ``fmt`` rejects it."""
+    """Save the current frame, converting its mode if ``fmt`` rejects it.
+
+    The converted copy is also used when the writer can't seek the source's frames
+    (the AVIF writer walks every frame, and a PSD without layers has none).
+    """
     try:
         image.save(dest, format=fmt.name)
         return
-    except OSError, ValueError:
+    except OSError, ValueError, EOFError:
         dest.unlink(missing_ok=True)  # discard any partially written file
     _fallback_frame(image, fmt).save(dest, format=fmt.name)
 
@@ -151,7 +169,7 @@ def convert(image: Image.Image, dest: Path, fmt: Format) -> None:
     If the image is an animation and ``fmt`` can store one, every frame is written,
     keeping per-frame durations and the number of plays. Otherwise, or if the
     frames differ in size, only the first frame is written. ``image`` is left on
-    its first frame.
+    the frame it was on.
     """
     frames = _animation_frames(image) if fmt.animated else []
     if len(frames) < 2 or len({frame.size for frame in frames}) > 1:
