@@ -11,3 +11,6 @@ wheels/
 
 # Tool caches
 .ruff_cache/
+
+# Scratch Files
+.scratch/
