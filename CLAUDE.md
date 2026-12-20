@@ -39,7 +39,9 @@ uv run libyear text --sort .scratch/requirements.txt
 - Run `ruff format`, `ruff check`, `ty check` and `pytest` before committing; all must pass.
   CI (`.github/workflows/ci.yml`, Ubuntu) runs them on every PR and on pushes to `main`,
   plus `libyear`, which only warns.
-- Unit tests live in `tests/`; GUI code beyond pure helpers is not unit tested.
+- Unit tests live in `tests/`. Coverage must stay at 100% (`fail_under`). Code that cannot
+  run in CI, such as the tkinter window (no display), is excluded where it is defined with
+  `# pragma: no cover - <reason>`; pure helpers in `gui.py` are still tested.
 - Prefer the standard library; add third-party dependencies with `uv add` only when needed.
 - Keep conversion logic independent of the GUI/CLI so both front ends share it.
 - Full type hints on all functions.
