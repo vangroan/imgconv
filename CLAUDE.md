@@ -37,6 +37,8 @@ uv run libyear text --sort .scratch/requirements.txt
 ## Conventions
 
 - Run `ruff format`, `ruff check`, `ty check` and `pytest` before committing; all must pass.
+  CI (`.github/workflows/ci.yml`, Ubuntu) runs them on every PR and on pushes to `main`,
+  plus `libyear`, which only warns.
 - Unit tests live in `tests/`; GUI code beyond pure helpers is not unit tested.
 - Prefer the standard library; add third-party dependencies with `uv add` only when needed.
 - Keep conversion logic independent of the GUI/CLI so both front ends share it.
