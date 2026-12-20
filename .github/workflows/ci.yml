@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Use uv's own Python builds: the runner's system Python has no tkinter.
+  UV_MANAGED_PYTHON: "1"
+
 # A newer push to the same PR or branch cancels the run in progress.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
