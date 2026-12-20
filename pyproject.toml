@@ -7,7 +7,9 @@ authors = [
     { name = "Willem Victor", email = "wimpievictor@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "pillow>=13.0.0",
+]
 
 [project.scripts]
 imgconv = "imgconv.cli:main"
