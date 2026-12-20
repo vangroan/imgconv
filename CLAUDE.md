@@ -24,7 +24,14 @@ uv run imgconv --gui    # run GUI
 uv run ruff format .    # format
 uv run ruff check .     # lint (add --fix to autofix)
 uv run ty check         # type check
+
+# dependency freshness (libyears behind), from the locked versions
+uv export --format requirements-txt --no-hashes --all-groups -q -o .scratch/requirements.txt
+uv run libyear text --sort .scratch/requirements.txt
 ```
+
+`libyear` comes from `pylibyear` (the original `libyear` package is unmaintained). Its
+`toml` command ignores `>=` minimums, so always measure the exported lock as above.
 
 ## Conventions
 
