@@ -3,6 +3,10 @@ name = "imgconv"
 version = "0.1.0"
 edition = "2024"
 
+# Without any optimisation, image conversion is very slow.
+[profile.dev]
+opt-level = 1
+
 [dependencies]
 eframe = "0.38.1"
 gif = "0.14"
