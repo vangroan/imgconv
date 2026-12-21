@@ -55,14 +55,14 @@ git fetch origin
 
 ## 5. Implement
 
-- Follow `CLAUDE.md`: keep conversion logic separate from the GUI and CLI, add full type hints, prefer the standard library.
+- Follow `CLAUDE.md`: keep conversion logic separate from the GUI and CLI, and add dependencies only when needed.
 - Keep the change scoped to the issue. Don't refactor unrelated code.
 - Add or update tests when the project has them and the change can be tested.
 - Before committing, make sure all of these pass, and fix what they report:
   ```sh
-  uv run ruff format .
-  uv run ruff check .
-  uv run ty check
+  cargo fmt
+  cargo clippy --all-targets -- -D warnings
+  cargo test
   ```
 
 ## 6. Commit
@@ -93,4 +93,4 @@ End with a short message, no more than a few lines:
 
 - the PR URL
 - one line on what changed
-- whether format, lint and type checks passed, and anything left open or worth reviewing
+- whether format, lint and tests passed, and anything left open or worth reviewing

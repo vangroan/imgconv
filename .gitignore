@@ -1,20 +1,5 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# Tool caches
-.ruff_cache/
+/target
+license.html
 
 # Scratch Files
 .scratch/
-
-# Test coverage
-.coverage
-htmlcov/

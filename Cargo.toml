@@ -3,12 +3,14 @@ name = "imgconv"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+default-run = "imgconv"
 
 # Without any optimisation, image conversion is very slow.
 [profile.dev]
 opt-level = 1
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 eframe = "0.38.1"
 gif = "0.14"
 image = "0.25.10"

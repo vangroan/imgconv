@@ -88,6 +88,58 @@ pub fn format_name(format: Option<ImageFormat>) -> String {
     }
 }
 
+/// Find a target format by file extension or name, ignoring case, e.g. `jpg`,
+/// `jpeg`, `TIF` or `qoi`.
+pub fn find_format(name: &str) -> Option<Format> {
+    let by_extension = ImageFormat::from_extension(name)
+        .and_then(|format| FORMATS.iter().find(|f| f.format == format));
+    by_extension
+        .or_else(|| FORMATS.iter().find(|f| f.label.eq_ignore_ascii_case(name)))
+        .copied()
+}
+
+/// The target format for a file name's extension, if it is one this module writes.
+pub fn format_for_path(path: &Path) -> Option<Format> {
+    find_format(path.extension()?.to_str()?)
+}
+
+/// Something a conversion cannot keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loss {
+    /// Only the still image of an animation is written.
+    Animation,
+    /// Transparent pixels are flattened onto white.
+    Transparency,
+}
+
+impl fmt::Display for Loss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Animation => "the animation is not kept; only the still image is written",
+            Self::Transparency => "transparency is not kept; transparent pixels become white",
+        })
+    }
+}
+
+/// What converting `source` to `fmt` loses, as `encode` writes it.
+pub fn losses(source: &Source, fmt: &Format) -> Vec<Loss> {
+    let mut losses = Vec::new();
+    if let Some(animation) = &source.animation
+        && !(fmt.animated && same_size(&animation.frames))
+    {
+        losses.push(Loss::Animation);
+    }
+    if !fmt.alpha && is_transparent(&source.image) {
+        losses.push(Loss::Transparency);
+    }
+    losses
+}
+
+/// Whether any pixel is less than fully opaque.
+fn is_transparent(image: &DynamicImage) -> bool {
+    has_alpha(image) && image.to_rgba8().pixels().any(|p| p[3] < u8::MAX)
+}
+
 /// Why loading or converting an image failed.
 #[derive(Debug)]
 pub enum Error {
@@ -953,5 +1005,101 @@ mod tests {
             *frame = Frame::new(RgbaImage::new(0, 0));
         }
         assert!(encode(&source, &fmt(ImageFormat::Png)).is_err());
+    }
+
+    // --- format lookup and losses ---------------------------------------------------
+
+    #[test]
+    fn find_format_by_extension_or_name() {
+        let cases = [
+            ("png", ImageFormat::Png),
+            ("PNG", ImageFormat::Png),
+            ("jpg", ImageFormat::Jpeg),
+            ("jpeg", ImageFormat::Jpeg),
+            ("JPEG", ImageFormat::Jpeg),
+            ("tif", ImageFormat::Tiff),
+            ("tiff", ImageFormat::Tiff),
+            ("ppm", ImageFormat::Pnm),
+            ("pnm", ImageFormat::Pnm),
+            ("ico", ImageFormat::Ico),
+            ("windows icon", ImageFormat::Ico),
+            ("WebP", ImageFormat::WebP),
+        ];
+        for (name, format) in cases {
+            assert_eq!(find_format(name).map(|f| f.format), Some(format), "{name}");
+        }
+    }
+
+    #[test]
+    fn find_format_rejects_unknown_and_unwritable() {
+        for name in ["", "xyz", ".png", "hdr", "exr"] {
+            assert_eq!(find_format(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_format_is_found_by_its_extension_and_label() {
+        for f in FORMATS {
+            assert_eq!(find_format(f.extension), Some(*f));
+            assert_eq!(find_format(f.label), Some(*f));
+        }
+    }
+
+    #[test]
+    fn format_for_path_uses_the_extension() {
+        let found = |p: &str| format_for_path(Path::new(p)).map(|f| f.format);
+        assert_eq!(found("out/a.JPG"), Some(ImageFormat::Jpeg));
+        assert_eq!(found("a.tar.webp"), Some(ImageFormat::WebP));
+        assert_eq!(found("a"), None);
+        assert_eq!(found("a.xyz"), None);
+        assert_eq!(found("out/"), None);
+    }
+
+    #[test]
+    fn losses_of_an_animation() {
+        let source = animation(0);
+        assert!(losses(&source, &fmt(ImageFormat::Gif)).is_empty());
+        assert!(losses(&source, &fmt(ImageFormat::Png)).is_empty());
+        assert_eq!(
+            losses(&source, &fmt(ImageFormat::WebP)),
+            vec![Loss::Animation]
+        );
+    }
+
+    #[test]
+    fn losses_of_an_animation_with_frames_of_different_sizes() {
+        let mut source = animation(0);
+        source.animation.as_mut().unwrap().frames[1] = make_frames(4).remove(0);
+        assert_eq!(
+            losses(&source, &fmt(ImageFormat::Gif)),
+            vec![Loss::Animation]
+        );
+    }
+
+    #[test]
+    fn losses_of_transparency() {
+        let source = still(rgba_image());
+        assert!(losses(&source, &fmt(ImageFormat::Png)).is_empty());
+        assert_eq!(
+            losses(&source, &fmt(ImageFormat::Jpeg)),
+            vec![Loss::Transparency]
+        );
+        // An alpha channel that is fully opaque loses nothing.
+        let opaque = still(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])).into());
+        assert!(losses(&opaque, &fmt(ImageFormat::Jpeg)).is_empty());
+        let rgb = still(ImageBuffer::from_pixel(2, 2, Rgb([1u8, 2, 3])).into());
+        assert!(losses(&rgb, &fmt(ImageFormat::Bmp)).is_empty());
+    }
+
+    #[test]
+    fn losses_can_be_both() {
+        let mut source = animation(0);
+        source.image = rgba_image();
+        assert_eq!(
+            losses(&source, &fmt(ImageFormat::Jpeg)),
+            vec![Loss::Animation, Loss::Transparency]
+        );
+        assert!(Loss::Animation.to_string().contains("animation"));
+        assert!(Loss::Transparency.to_string().contains("transparen"));
     }
 }
