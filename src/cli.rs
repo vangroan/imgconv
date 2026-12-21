@@ -3,53 +3,20 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-pub const USAGE: &str = "usage: imgconv [-h] [--gui]";
+use clap::Parser;
 
-pub const HELP: &str = "\
-usage: imgconv [-h] [--gui]
-
-Convert image files between formats.
-
-options:
-  -h, --help  show this help message and exit
-  --gui       launch the graphical interface";
-
-/// What the command line asks for.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Command {
-    /// Run the CLI, or the GUI if `gui` is set.
-    Run { gui: bool },
-    /// Print the help text.
-    Help,
+/// Convert image files between formats.
+#[derive(Debug, PartialEq, Eq, Parser)]
+#[command(name = "imgconv", version)]
+pub struct Cli {
+    /// Launch the graphical interface
+    #[arg(long)]
+    pub gui: bool,
 }
 
 /// Parse the arguments, not including the program name.
-///
-/// Returns the unrecognised arguments as an error.
-pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Vec<OsString>> {
-    let mut gui = false;
-    let mut unknown = Vec::new();
-    for arg in args {
-        match arg.to_str() {
-            Some("-h" | "--help") => return Ok(Command::Help),
-            Some("--gui") => gui = true,
-            _ => unknown.push(arg),
-        }
-    }
-    if unknown.is_empty() {
-        Ok(Command::Run { gui })
-    } else {
-        Err(unknown)
-    }
-}
-
-/// The message for unrecognised arguments.
-pub fn unknown_args_message(unknown: &[OsString]) -> String {
-    let args: Vec<_> = unknown.iter().map(|arg| arg.to_string_lossy()).collect();
-    format!(
-        "{USAGE}\nimgconv: error: unrecognized arguments: {}",
-        args.join(" ")
-    )
+pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
+    Cli::try_parse_from(std::iter::once(OsString::from("imgconv")).chain(args))
 }
 
 /// Run the command line; `launch_gui` starts the GUI and returns its exit code.
@@ -58,18 +25,16 @@ pub fn main(
     launch_gui: impl FnOnce() -> ExitCode,
 ) -> ExitCode {
     match parse_args(args) {
-        Ok(Command::Help) => {
-            println!("{HELP}");
-            ExitCode::SUCCESS
-        }
-        Ok(Command::Run { gui: true }) => launch_gui(),
-        Ok(Command::Run { gui: false }) => {
+        Ok(Cli { gui: true }) => launch_gui(),
+        Ok(Cli { gui: false }) => {
             println!("Hello, world!");
             ExitCode::SUCCESS
         }
-        Err(unknown) => {
-            eprintln!("{}", unknown_args_message(&unknown));
-            ExitCode::from(2)
+        // Help and version requests also arrive here; clap prints them to stdout
+        // and gives them exit code 0, and real errors to stderr with exit code 2.
+        Err(err) => {
+            let _ = err.print();
+            ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2))
         }
     }
 }
@@ -77,20 +42,27 @@ pub fn main(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
     }
 
     #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
     fn no_arguments_runs_cli() {
-        assert_eq!(parse_args(args(&[])), Ok(Command::Run { gui: false }));
+        assert_eq!(parse_args(args(&[])).unwrap(), Cli { gui: false });
         assert_eq!(main(args(&[]), || unreachable!()), ExitCode::SUCCESS);
     }
 
     #[test]
     fn gui_flag_launches_gui() {
-        assert_eq!(parse_args(args(&["--gui"])), Ok(Command::Run { gui: true }));
+        assert_eq!(parse_args(args(&["--gui"])).unwrap(), Cli { gui: true });
         let mut calls = 0;
         let code = main(args(&["--gui"]), || {
             calls += 1;
@@ -101,22 +73,34 @@ mod tests {
     }
 
     #[test]
-    fn help_wins() {
+    fn help_is_shown() {
         for flag in ["-h", "--help"] {
-            assert_eq!(parse_args(args(&["--bogus", flag])), Ok(Command::Help));
+            let err = parse_args(args(&[flag])).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+            assert_eq!(err.exit_code(), 0);
+            assert!(err.to_string().contains("--gui"));
         }
         assert_eq!(
             main(args(&["--help"]), || unreachable!()),
             ExitCode::SUCCESS
         );
-        assert!(HELP.contains("--gui"));
+    }
+
+    #[test]
+    fn version_is_shown() {
+        let err = parse_args(args(&["--version"])).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(
+            main(args(&["--version"]), || unreachable!()),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]
     fn unknown_argument_is_an_error() {
-        let unknown = parse_args(args(&["--bogus", "--gui", "x"])).unwrap_err();
-        assert_eq!(unknown, args(&["--bogus", "x"]));
-        assert!(unknown_args_message(&unknown).ends_with("unrecognized arguments: --bogus x"));
+        let err = parse_args(args(&["--bogus", "--gui"])).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        assert!(err.to_string().contains("--bogus"));
         assert_eq!(
             main(args(&["--bogus"]), || unreachable!()),
             ExitCode::from(2)

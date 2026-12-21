@@ -7,7 +7,7 @@ GUI and CLI app that converts image files between formats.
 - Rust (edition 2024, stable toolchain), built with Cargo.
 - Image decoding/encoding: `image`, plus `gif` and `png` for animations.
 - GUI: `eframe` (egui); native file and message dialogs: `rfd`.
-- CLI: hand-written argument parsing in `src/cli.rs` (no parser crate).
+- CLI: `clap` (derive) in `src/cli.rs`.
 - Format: `rustfmt`. Lint: `clippy`.
 
 ## Layout
