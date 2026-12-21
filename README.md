@@ -1,6 +1,19 @@
 # imgconv
 
-Convert image files between formats, via a GUI or CLI.
+`imgconv` is a small, free tool that turns your images into other formats.
+Got a WebP you need as a PNG, or a folder of BMPs you'd like as JPEGs?
+`imgconv` handles it in a few clicks or one command.
+
+- **Lots of formats**: PNG, JPEG, WebP, AVIF, GIF, BMP, TIFF, Windows icon (ICO),
+  QOI, TGA and PPM.
+- **Keeps your animations**: animated GIFs, PNGs and WebPs stay animated when you
+  convert them to GIF or PNG.
+- **Simple window**: drag an image onto it, see a preview, pick a format and save.
+- **Command line too**: convert one file or a whole batch from a terminal or script.
+- **Careful with your files**: it never overwrites anything unless you ask it to,
+  and it tells you when a format can't keep transparency or animation.
+
+Download it from [itch.io](https://vangroan.itch.io/imgconv) or the [releases](https://github.com/vangroan/imgconv/releases) page.
 
 ## Usage
 
@@ -23,6 +36,23 @@ From a checkout, run it with Cargo:
 cargo run -- photo.png --to webp   # CLI
 cargo run -- --gui                 # GUI
 cargo run --bin imgconv-gui        # GUI (no console window on Windows)
+```
+
+## Supported Output Formats
+
+```
+FORMAT        EXTENSION  TRANSPARENCY  ANIMATION
+PNG           png        yes           yes
+JPEG          jpg        no            no
+WebP          webp       yes           no
+AVIF          avif       yes           no
+GIF           gif        yes           yes
+BMP           bmp        no            no
+TIFF          tiff       yes           no
+Windows icon  ico        yes           no
+QOI           qoi        yes           no
+TGA           tga        yes           no
+PPM           ppm        no            no
 ```
 
 ## Development
