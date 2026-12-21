@@ -4,44 +4,45 @@ GUI and CLI app that converts image files between formats.
 
 ## Stack
 
-- Python 3.14, managed with `uv` (src layout, `uv_build` backend).
-- GUI: standard library `tkinter` (use `ttk` widgets).
-- CLI: standard library `argparse`.
-- Lint/format: `ruff`. Type check: `ty`. Config lives in `pyproject.toml`.
+- Rust (edition 2024, stable toolchain), built with Cargo.
+- Image decoding/encoding: `image`, plus `gif` and `png` for animations.
+- GUI: `eframe` (egui); native file and message dialogs: `rfd`.
+- CLI: hand-written argument parsing in `src/cli.rs` (no parser crate).
+- Format: `rustfmt`. Lint: `clippy`.
 
 ## Layout
 
-- `src/imgconv/cli.py` — CLI entry point (`imgconv` script); `--gui` launches the GUI.
-- `src/imgconv/gui.py` — tkinter app (`imgconv-gui` gui-script, no console on Windows).
-- `src/imgconv/__main__.py` — enables `python -m imgconv`.
+- `src/lib.rs` — library crate exposing the `cli`, `convert` and `gui` modules.
+- `src/convert.rs` — conversion logic, shared by both front ends.
+- `src/cli.rs` — CLI entry point; `--gui` launches the GUI.
+- `src/gui.rs` — eframe app.
+- `src/main.rs` — `imgconv` binary (CLI).
+- `src/bin/imgconv-gui.rs` — `imgconv-gui` binary (GUI, no console window on Windows).
+- `about.toml`, `about.hbs` — `cargo about` config and template for third-party licences.
 
 ## Commands
 
 ```sh
-uv sync                 # install deps
-uv run imgconv          # run CLI
-uv run imgconv --gui    # run GUI
-uv run ruff format .    # format
-uv run ruff check .     # lint (add --fix to autofix)
-uv run ty check         # type check
-uv run pytest --cov     # run tests with coverage
+cargo run                                      # run CLI
+cargo run -- --gui                             # run GUI
+cargo run --bin imgconv-gui                    # run GUI without a console window
+cargo fmt                                      # format
+cargo clippy --all-targets -- -D warnings      # lint
+cargo test                                     # run tests
 
-# dependency freshness (libyears behind), from the locked versions
-uv export --format requirements-txt --no-hashes --all-groups -q -o .scratch/requirements.txt
-uv run libyear text --sort .scratch/requirements.txt
+# third-party licence report (needs `cargo install cargo-about`)
+cargo about generate about.hbs -o license.html
 ```
-
-`libyear` comes from `pylibyear` (the original `libyear` package is unmaintained). Its
-`toml` command ignores `>=` minimums, so always measure the exported lock as above.
 
 ## Conventions
 
-- Run `ruff format`, `ruff check`, `ty check` and `pytest` before committing; all must pass.
-  CI (`.github/workflows/ci.yml`, Ubuntu) runs them on every PR and on pushes to `main`,
-  plus `libyear`, which only warns.
-- Unit tests live in `tests/`. Coverage must stay at 100% (`fail_under`). Code that cannot
-  run in CI, such as the tkinter window (no display), is excluded where it is defined with
-  `# pragma: no cover - <reason>`; pure helpers in `gui.py` are still tested.
-- Prefer the standard library; add third-party dependencies with `uv add` only when needed.
+- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
+  before committing; all must pass. CI (`.github/workflows/ci.yml`, Ubuntu and Windows)
+  runs them on every PR and on pushes to `main`.
+- Unit tests live in `#[cfg(test)] mod tests` at the bottom of each module. Code that needs
+  a display, such as the eframe window, is not tested; pure helpers in `gui.rs` still are.
+- Keep `Cargo.lock` committed; CI builds with `--locked`.
+- Add dependencies with `cargo add` only when needed. A new dependency's licence must be in
+  `about.toml`'s `accepted` list.
 - Keep conversion logic independent of the GUI/CLI so both front ends share it.
-- Full type hints on all functions.
+- Licensed `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).

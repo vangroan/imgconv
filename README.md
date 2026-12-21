@@ -5,20 +5,20 @@ Convert image files between formats, via a GUI or CLI.
 ## Usage
 
 ```sh
-uv run imgconv          # CLI
-uv run imgconv --gui    # GUI
-uv run imgconv-gui      # GUI (no console window on Windows)
+cargo run                      # CLI
+cargo run -- --gui             # GUI
+cargo run --bin imgconv-gui    # GUI (no console window on Windows)
 ```
 
 ## Development
 
 ```sh
-uv sync
-uv run ruff format .
-uv run ruff check .
-uv run ty check
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
