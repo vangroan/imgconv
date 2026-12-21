@@ -13,7 +13,7 @@ Got a WebP you need as a PNG, or a folder of BMPs you'd like as JPEGs?
 - **Careful with your files**: it never overwrites anything unless you ask it to,
   and it tells you when a format can't keep transparency or animation.
 
-Download it from [itch.io](https://vangroan.itch.io/imgconv) or the [releases](https://github.com/vangroan/vermin/releases) page.
+Download it from [itch.io](https://vangroan.itch.io/imgconv) or the [releases](https://github.com/vangroan/imgconv/releases) page.
 
 ## Usage
 
