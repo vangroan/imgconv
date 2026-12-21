@@ -1,0 +1,27 @@
+# Licences of third-party dependencies, for `cargo about generate about.hbs`.
+
+# The platforms imgconv ships on. Without this, cargo-about checks every target and
+# fails on `libfuzzer-sys` (NCSA), which rav1e only uses when built for fuzzing.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+# Build tools and test helpers are not distributed with the app.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# In order of preference: where a crate offers a choice, the first accepted one is used.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0", # icu_*, unicode-ident
+    "BSD-3-Clause", # ravif, exr, tiny-skia, avif-serialize, lebe
+    "BSD-2-Clause", # rav1e, av1-grain, v_frame, arrayref
+    "Zlib", # foldhash, zlib-rs
+    "ISC", # libloading
+    "BSL-1.0", # clipboard-win, error-code
+    "OFL-1.1", # epaint_default_fonts (egui's built-in fonts)
+    "Ubuntu-font-1.0", # epaint_default_fonts
+]
