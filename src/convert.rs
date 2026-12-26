@@ -1,5 +1,6 @@
 //! Image format conversion, shared by the GUI and CLI front ends.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -156,12 +157,26 @@ pub fn losses(source: &Source, fmt: &Format) -> Vec<Loss> {
 /// Whether the alpha threshold makes a difference when converting `source` to `fmt`:
 /// the format has no partial transparency, and a pixel to be written does.
 pub fn loses_partial_alpha(source: &Source, fmt: &Format) -> bool {
+    partial_alpha_image(source, fmt).is_some()
+}
+
+/// The first image written when converting `source` to `fmt` that the alpha threshold
+/// changes: an animation frame, or the still image if no animation is written. `None` if
+/// the threshold makes no difference.
+pub fn partial_alpha_image<'a>(source: &'a Source, fmt: &Format) -> Option<Cow<'a, RgbaImage>> {
     let is_partial = |image: &RgbaImage| image.pixels().any(|p| !matches!(p[3], 0 | u8::MAX));
-    fmt.binary_alpha()
-        && match written_animation(source, fmt) {
-            Some(animation) => animation.frames.iter().any(|f| is_partial(f.buffer())),
-            None => has_alpha(&source.image) && is_partial(&source.image.to_rgba8()),
-        }
+    if !fmt.binary_alpha() {
+        return None;
+    }
+    if let Some(animation) = written_animation(source, fmt) {
+        let mut images = animation.frames.iter().map(Frame::buffer);
+        return images.find(|image| is_partial(image)).map(Cow::Borrowed);
+    }
+    if !has_alpha(&source.image) {
+        return None;
+    }
+    let image = source.image.to_rgba8();
+    is_partial(&image).then_some(Cow::Owned(image))
 }
 
 /// Whether any pixel is less than fully opaque.
