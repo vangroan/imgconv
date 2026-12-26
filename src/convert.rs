@@ -1,22 +1,28 @@
 //! Image format conversion, shared by the GUI and CLI front ends.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::Path;
 
+use color_quant::NeuQuant;
 use image::codecs::avif::AvifEncoder;
-use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::codecs::webp::WebPDecoder;
-use image::error::{EncodingError, ImageFormatHint};
+use image::error::{EncodingError, ImageFormatHint, ParameterError, ParameterErrorKind};
 use image::imageops::FilterType;
 use image::metadata::LoopCount;
 use image::{
     AnimationDecoder, Delay, DynamicImage, Frame, ImageError, ImageFormat, ImageReader,
-    ImageResult, RgbImage,
+    ImageResult, RgbImage, Rgba, RgbaImage,
 };
+
+/// The alpha threshold to use unless the user picks another; see [`encode`].
+pub const DEFAULT_ALPHA_THRESHOLD: u8 = 128;
 
 /// A target image format the `image` crate can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +54,12 @@ impl Format {
             alpha,
             animated,
         }
+    }
+
+    /// Whether the format's pixels are either fully transparent or fully opaque, so
+    /// that writing it applies the alpha threshold.
+    pub fn binary_alpha(&self) -> bool {
+        self.format == ImageFormat::Gif
     }
 }
 
@@ -110,6 +122,8 @@ pub enum Loss {
     Animation,
     /// Transparent pixels are flattened onto white.
     Transparency,
+    /// Partly transparent pixels become fully transparent or fully opaque.
+    PartialTransparency,
 }
 
 impl fmt::Display for Loss {
@@ -117,6 +131,10 @@ impl fmt::Display for Loss {
         f.write_str(match self {
             Self::Animation => "the animation is not kept; only the still image is written",
             Self::Transparency => "transparency is not kept; transparent pixels become white",
+            Self::PartialTransparency => {
+                "partial transparency is not kept; \
+                 each pixel becomes fully transparent or fully opaque"
+            }
         })
     }
 }
@@ -124,15 +142,41 @@ impl fmt::Display for Loss {
 /// What converting `source` to `fmt` loses, as `encode` writes it.
 pub fn losses(source: &Source, fmt: &Format) -> Vec<Loss> {
     let mut losses = Vec::new();
-    if let Some(animation) = &source.animation
-        && !(fmt.animated && same_size(&animation.frames))
-    {
+    if source.animation.is_some() && written_animation(source, fmt).is_none() {
         losses.push(Loss::Animation);
     }
     if !fmt.alpha && is_transparent(&source.image) {
         losses.push(Loss::Transparency);
     }
+    if loses_partial_alpha(source, fmt) {
+        losses.push(Loss::PartialTransparency);
+    }
     losses
+}
+
+/// Whether the alpha threshold makes a difference when converting `source` to `fmt`:
+/// the format has no partial transparency, and a pixel to be written does.
+pub fn loses_partial_alpha(source: &Source, fmt: &Format) -> bool {
+    partial_alpha_image(source, fmt).is_some()
+}
+
+/// The first image written when converting `source` to `fmt` that the alpha threshold
+/// changes: an animation frame, or the still image if no animation is written. `None` if
+/// the threshold makes no difference.
+pub fn partial_alpha_image<'a>(source: &'a Source, fmt: &Format) -> Option<Cow<'a, RgbaImage>> {
+    let is_partial = |image: &RgbaImage| image.pixels().any(|p| !matches!(p[3], 0 | u8::MAX));
+    if !fmt.binary_alpha() {
+        return None;
+    }
+    if let Some(animation) = written_animation(source, fmt) {
+        let mut images = animation.frames.iter().map(Frame::buffer);
+        return images.find(|image| is_partial(image)).map(Cow::Borrowed);
+    }
+    if !has_alpha(&source.image) {
+        return None;
+    }
+    let image = source.image.to_rgba8();
+    is_partial(&image).then_some(Cow::Owned(image))
 }
 
 /// Whether any pixel is less than fully opaque.
@@ -291,11 +335,13 @@ fn gif_plays(bytes: &[u8]) -> u32 {
 
 /// Return the GIF repeat setting that plays `plays` times, or `None` to write no
 /// loop count, which plays once.
-fn gif_repeat(plays: u32) -> Option<Repeat> {
+fn gif_repeat(plays: u32) -> Option<gif::Repeat> {
     match plays {
-        0 => Some(Repeat::Infinite),
+        0 => Some(gif::Repeat::Infinite),
         1 => None,
-        n => Some(Repeat::Finite(u16::try_from(n - 1).unwrap_or(u16::MAX))),
+        n => Some(gif::Repeat::Finite(
+            u16::try_from(n - 1).unwrap_or(u16::MAX),
+        )),
     }
 }
 
@@ -330,16 +376,33 @@ fn flatten(image: &DynamicImage, background: [u8; 3]) -> RgbImage {
     flat
 }
 
+/// Make every pixel fully transparent if its alpha is below `threshold`, and fully
+/// opaque otherwise, keeping its colour.
+///
+/// Fully transparent pixels stay so whatever the threshold: 0 acts as 1.
+pub fn apply_alpha_threshold(image: &mut RgbaImage, threshold: u8) {
+    let threshold = threshold.max(1);
+    for pixel in image.pixels_mut() {
+        pixel[3] = if pixel[3] < threshold { 0 } else { u8::MAX };
+    }
+}
+
 const WHITE: [u8; 3] = [255, 255, 255];
 
 /// Prepare an image for a format, before the encoder's own conversion.
 ///
 /// Encoders that cannot store alpha drop it, which turns transparent pixels black, so
-/// transparent images are flattened onto white for them first. Icons are converted
-/// to RGBA and scaled down to fit.
-fn prepare(image: &DynamicImage, fmt: &Format) -> DynamicImage {
+/// transparent images are flattened onto white for them first. The alpha threshold
+/// is applied for formats without partial transparency. Icons are converted to RGBA
+/// and scaled down to fit.
+fn prepare(image: &DynamicImage, fmt: &Format, alpha_threshold: u8) -> DynamicImage {
     if !fmt.alpha && has_alpha(image) {
         return flatten(image, WHITE).into();
+    }
+    if fmt.binary_alpha() && has_alpha(image) {
+        let mut rgba = image.to_rgba8();
+        apply_alpha_threshold(&mut rgba, alpha_threshold);
+        return rgba.into();
     }
     if fmt.format == ImageFormat::Ico {
         // An icon's embedded PNG must be RGBA, and at most 256 x 256: scale larger
@@ -375,6 +438,10 @@ fn write_still(image: &DynamicImage, fmt: &Format) -> ImageResult<Vec<u8>> {
         ImageFormat::Pnm => image.write_with_encoder(
             PnmEncoder::new(&mut out).with_subtype(PnmSubtype::Pixmap(SampleEncoding::Binary)),
         )?,
+        ImageFormat::Gif if has_alpha(image) => {
+            let frame = gif_frame(&image.to_rgba8(), 1)?;
+            return write_gif([Ok(frame)], None);
+        }
         // Speed and quality as Pillow uses; the crate's default speed is much slower.
         ImageFormat::Avif => {
             image.write_with_encoder(AvifEncoder::new_with_speed_quality(&mut out, 6, 75))?;
@@ -385,29 +452,144 @@ fn write_still(image: &DynamicImage, fmt: &Format) -> ImageResult<Vec<u8>> {
 }
 
 /// Encode a still image, converting it to plain RGB(A) if `fmt` rejects its colour type.
-fn encode_still(image: &DynamicImage, fmt: &Format) -> ImageResult<Vec<u8>> {
-    let image = prepare(image, fmt);
+fn encode_still(image: &DynamicImage, fmt: &Format, alpha_threshold: u8) -> ImageResult<Vec<u8>> {
+    let image = prepare(image, fmt, alpha_threshold);
     write_still(&image, fmt).or_else(|_| write_still(&fallback_image(&image, fmt), fmt))
 }
 
-fn encode_gif(animation: &Animation) -> ImageResult<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        // Speed 10 of 1..=30: the default, 1, takes very long on large animations.
-        let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
-        if let Some(repeat) = gif_repeat(animation.plays) {
-            encoder.set_repeat(repeat)?;
+fn encode_gif(animation: &Animation, alpha_threshold: u8) -> ImageResult<Vec<u8>> {
+    let frames = animation.frames.iter().map(|frame| {
+        let mut buffer = frame.buffer().clone();
+        apply_alpha_threshold(&mut buffer, alpha_threshold);
+        // Speed 10 of 1..=30: the best quality, 1, takes very long on large animations.
+        let mut gif_frame = gif_frame(&buffer, 10)?;
+        gif_frame.delay = gif_delay(frame.delay());
+        Ok(gif_frame)
+    });
+    write_gif(frames, gif_repeat(animation.plays))
+}
+
+/// Return a GIF frame delay, in hundredths of a second, close to `delay`.
+fn gif_delay(delay: Delay) -> u16 {
+    let (numer, denom) = delay.numer_denom_ms();
+    u16::try_from(numer / denom.max(1) / 10).unwrap_or(u16::MAX)
+}
+
+/// Convert an image to a GIF frame with its own palette.
+///
+/// Pixels with an alpha of 0 become transparent, and all others opaque. If there are too
+/// many colours they are approximated; `speed` (1..=30) trades quality for speed.
+///
+/// The `gif` crate can do this too, but when it approximates colours it may give
+/// transparent and opaque pixels the same palette entry, making both transparent. Here
+/// transparent pixels have an entry to themselves.
+fn gif_frame(image: &RgbaImage, speed: i32) -> ImageResult<gif::Frame<'static>> {
+    let (Ok(width), Ok(height)) = (u16::try_from(image.width()), u16::try_from(image.height()))
+    else {
+        return Err(ImageError::Parameter(ParameterError::from_kind(
+            ParameterErrorKind::DimensionMismatch,
+        )));
+    };
+
+    let has_transparent = image.pixels().any(|p| p[3] == 0);
+    let max_colors = if has_transparent { 255 } else { 256 };
+    let (mut palette, mut indices) = exact_palette(image, max_colors)
+        .unwrap_or_else(|| reduced_palette(image, max_colors, speed));
+
+    let mut transparent = None;
+    if has_transparent {
+        // At most 255 colours of 3 bytes each come before this entry.
+        let index = (palette.len() / 3) as u8;
+        palette.extend([0, 0, 0]);
+        for (out, pixel) in indices.iter_mut().zip(image.pixels()) {
+            if pixel[3] == 0 {
+                *out = index;
+            }
         }
-        encoder.encode_frames(animation.frames.iter().map(|frame| {
-            Frame::from_parts(
-                frame.buffer().clone(),
-                frame.left(),
-                frame.top(),
-                frame.delay(),
-            )
-        }))?;
+        transparent = Some(index);
     }
+
+    let mut frame = gif::Frame::from_palette_pixels(width, height, indices, palette, transparent);
+    // Clear each frame before the next, so none shows through transparent pixels.
+    frame.dispose = gif::DisposalMethod::Background;
+    Ok(frame)
+}
+
+/// Return an RGB palette of the exact colours of the non-transparent pixels, and each
+/// pixel's index in it, or `None` if there are more than `max_colors` (at most 256).
+///
+/// Transparent pixels get index 0.
+fn exact_palette(image: &RgbaImage, max_colors: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut palette = Vec::new();
+    let mut indices = Vec::with_capacity(image.pixels().len());
+    let mut lookup = BTreeMap::new();
+    for &Rgba([r, g, b, a]) in image.pixels() {
+        if a == 0 {
+            indices.push(0);
+            continue;
+        }
+        let next = lookup.len();
+        let index = *lookup.entry([r, g, b]).or_insert(next);
+        if index == next {
+            if next == max_colors {
+                return None;
+            }
+            palette.extend([r, g, b]);
+        }
+        indices.push(index as u8);
+    }
+    Some((palette, indices))
+}
+
+/// Return an RGB palette of `colors` colours (at most 256) that approximates the
+/// non-transparent pixels, and each pixel's index in it.
+///
+/// Transparent pixels do not affect the palette, and get index 0.
+fn reduced_palette(image: &RgbaImage, colors: usize, speed: i32) -> (Vec<u8>, Vec<u8>) {
+    let opaque: Vec<u8> = image
+        .pixels()
+        .filter(|p| p[3] != 0)
+        .flat_map(|p| [p[0], p[1], p[2], u8::MAX])
+        .collect();
+    let quantizer = NeuQuant::new(speed, colors, &opaque);
+    let indices = image
+        .pixels()
+        .map(|p| match p[3] {
+            0 => 0,
+            _ => quantizer.index_of(&[p[0], p[1], p[2], u8::MAX]) as u8,
+        })
+        .collect();
+    (quantizer.color_map_rgb(), indices)
+}
+
+/// Write frames as a GIF of the first frame's size; `repeat: None` writes no loop count.
+fn write_gif(
+    frames: impl IntoIterator<Item = ImageResult<gif::Frame<'static>>>,
+    repeat: Option<gif::Repeat>,
+) -> ImageResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut frames = frames.into_iter().peekable();
+    let (width, height) = match frames.peek() {
+        Some(Ok(frame)) => (frame.width, frame.height),
+        // An error is returned by the loop below.
+        _ => (0, 0),
+    };
+    let mut encoder = gif::Encoder::new(&mut out, width, height, &[]).map_err(gif_error)?;
+    if let Some(repeat) = repeat {
+        encoder.set_repeat(repeat).map_err(gif_error)?;
+    }
+    for frame in frames {
+        encoder.write_frame(&frame?).map_err(gif_error)?;
+    }
+    drop(encoder);
     Ok(out)
+}
+
+fn gif_error(err: gif::EncodingError) -> ImageError {
+    ImageError::Encoding(EncodingError::new(
+        ImageFormatHint::Exact(ImageFormat::Gif),
+        err,
+    ))
 }
 
 fn png_error(err: png::EncodingError) -> ImageError {
@@ -446,6 +628,15 @@ fn same_size(frames: &[Frame]) -> bool {
         .all(|pair| pair[0].buffer().dimensions() == pair[1].buffer().dimensions())
 }
 
+/// The animation to write when converting `source` to `fmt`, or `None` if only the still
+/// image is written.
+fn written_animation<'a>(source: &'a Source, fmt: &Format) -> Option<&'a Animation> {
+    source
+        .animation
+        .as_ref()
+        .filter(|animation| fmt.animated && same_size(&animation.frames))
+}
+
 /// Encode `source` in format `fmt`, returning the file's bytes.
 ///
 /// The image keeps its own colour type if the format accepts it. Otherwise it is
@@ -455,25 +646,30 @@ fn same_size(frames: &[Frame]) -> bool {
 /// If the source is an animation and `fmt` can store one (PNG and GIF), every frame
 /// is written, keeping per-frame delays and the number of plays. Otherwise, or if the
 /// frames differ in size, only the still image is written.
-pub fn encode(source: &Source, fmt: &Format) -> ImageResult<Vec<u8>> {
-    if let Some(animation) = &source.animation
-        && fmt.animated
-        && same_size(&animation.frames)
-    {
+///
+/// GIF has no partial transparency: pixels with an alpha below `alpha_threshold` become
+/// fully transparent, and the rest fully opaque. Other formats ignore the threshold.
+pub fn encode(source: &Source, fmt: &Format, alpha_threshold: u8) -> ImageResult<Vec<u8>> {
+    if let Some(animation) = written_animation(source, fmt) {
         match fmt.format {
-            ImageFormat::Gif => return encode_gif(animation),
+            ImageFormat::Gif => return encode_gif(animation, alpha_threshold),
             ImageFormat::Png => return encode_apng(animation),
             _ => {}
         }
     }
-    encode_still(&source.image, fmt)
+    encode_still(&source.image, fmt, alpha_threshold)
 }
 
-/// Write `source` to `dest` in format `fmt`.
+/// Write `source` to `dest` in format `fmt`; see [`encode`] for `alpha_threshold`.
 ///
 /// Nothing is written if encoding fails.
-pub fn convert(source: &Source, dest: &Path, fmt: &Format) -> Result<(), Error> {
-    let bytes = encode(source, fmt)?;
+pub fn convert(
+    source: &Source,
+    dest: &Path,
+    fmt: &Format,
+    alpha_threshold: u8,
+) -> Result<(), Error> {
+    let bytes = encode(source, fmt, alpha_threshold)?;
     fs::write(dest, bytes)?;
     Ok(())
 }
@@ -481,7 +677,8 @@ pub fn convert(source: &Source, dest: &Path, fmt: &Format) -> Result<(), Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{GenericImageView, ImageBuffer, Luma, LumaA, Rgb, Rgba, RgbaImage};
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{GenericImageView, ImageBuffer, Luma, LumaA, Rgb};
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -490,6 +687,16 @@ mod tests {
 
     fn fmt(format: ImageFormat) -> Format {
         *FORMATS.iter().find(|f| f.format == format).unwrap()
+    }
+
+    /// `encode` with the default alpha threshold.
+    fn encode(source: &Source, fmt: &Format) -> ImageResult<Vec<u8>> {
+        super::encode(source, fmt, DEFAULT_ALPHA_THRESHOLD)
+    }
+
+    /// `convert` with the default alpha threshold.
+    fn convert(source: &Source, dest: &Path, fmt: &Format) -> Result<(), Error> {
+        super::convert(source, dest, fmt, DEFAULT_ALPHA_THRESHOLD)
     }
 
     /// An 8x8 image: left half opaque red, right half fully transparent.
@@ -735,10 +942,14 @@ mod tests {
     #[test]
     fn prepare_scales_large_icons_down() {
         let image = still(RgbaImage::new(512, 300).into());
-        let out = prepare(&image.image, &fmt(ImageFormat::Ico));
+        let out = prepare(
+            &image.image,
+            &fmt(ImageFormat::Ico),
+            DEFAULT_ALPHA_THRESHOLD,
+        );
         assert_eq!(out.dimensions(), (256, 150));
         let gray = DynamicImage::ImageLuma8(ImageBuffer::new(8, 8));
-        let small = prepare(&gray, &fmt(ImageFormat::Ico));
+        let small = prepare(&gray, &fmt(ImageFormat::Ico), DEFAULT_ALPHA_THRESHOLD);
         assert_eq!(small.dimensions(), (8, 8));
         assert_eq!(small.color(), image::ColorType::Rgba8);
     }
@@ -761,12 +972,12 @@ mod tests {
 
     #[test]
     fn gif_repeat_for_plays() {
-        assert!(matches!(gif_repeat(0), Some(Repeat::Infinite)));
+        assert!(matches!(gif_repeat(0), Some(gif::Repeat::Infinite)));
         assert!(gif_repeat(1).is_none());
-        assert!(matches!(gif_repeat(3), Some(Repeat::Finite(2))));
+        assert!(matches!(gif_repeat(3), Some(gif::Repeat::Finite(2))));
         assert!(matches!(
             gif_repeat(100_000),
-            Some(Repeat::Finite(u16::MAX))
+            Some(gif::Repeat::Finite(u16::MAX))
         ));
     }
 
@@ -1005,6 +1216,182 @@ mod tests {
             *frame = Frame::new(RgbaImage::new(0, 0));
         }
         assert!(encode(&source, &fmt(ImageFormat::Png)).is_err());
+    }
+
+    // --- transparency in GIFs -------------------------------------------------------
+
+    const ALPHAS: [u8; 8] = [0, 1, 64, 127, 128, 218, 254, 255];
+
+    /// A row of red pixels with the alphas in `ALPHAS`.
+    fn alpha_row() -> RgbaImage {
+        RgbaImage::from_fn(8, 1, |x, _| Rgba([255, 0, 0, ALPHAS[x as usize]]))
+    }
+
+    fn animated(frames: Vec<RgbaImage>) -> Source {
+        Source {
+            format: None,
+            image: frames[0].clone().into(),
+            animation: Some(Animation {
+                frames: frames.into_iter().map(Frame::new).collect(),
+                plays: 0,
+            }),
+        }
+    }
+
+    fn alphas(image: &RgbaImage) -> Vec<u8> {
+        image.pixels().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn gif_applies_the_alpha_threshold_to_stills_and_animations() {
+        let gif = fmt(ImageFormat::Gif);
+        for (threshold, transparent) in [(0, 1), (1, 1), (64, 2), (128, 4), (255, 7)] {
+            let expected: Vec<u8> = (0..8)
+                .map(|i| if i < transparent { 0 } else { 255 })
+                .collect();
+
+            let bytes = super::encode(&still(alpha_row().into()), &gif, threshold).unwrap();
+            let out = load_bytes(&bytes, None).unwrap().image.to_rgba8();
+            assert_eq!(alphas(&out), expected, "still, {threshold}");
+            assert_eq!(out.get_pixel(7, 0), &Rgba([255, 0, 0, 255]));
+
+            let source = animated(vec![alpha_row(), alpha_row()]);
+            let bytes = super::encode(&source, &gif, threshold).unwrap();
+            for frame in load_bytes(&bytes, None).unwrap().animation.unwrap().frames {
+                assert_eq!(alphas(frame.buffer()), expected, "animated, {threshold}");
+            }
+        }
+    }
+
+    #[test]
+    fn gif_threshold_holds_with_a_reduced_palette() {
+        // Far more than 256 colours, so the encoder has to approximate them.
+        let image = RgbaImage::from_fn(64, 64, |x, y| {
+            Rgba([(x * 4) as u8, (y * 4) as u8, 90, (x * 4) as u8])
+        });
+        let mut expected = image.clone();
+        apply_alpha_threshold(&mut expected, DEFAULT_ALPHA_THRESHOLD);
+        let bytes = encode(&still(image.into()), &fmt(ImageFormat::Gif)).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().image.to_rgba8();
+        assert_eq!(alphas(&out), alphas(&expected));
+    }
+
+    /// Left half opaque white, right half many-coloured, with one soft white pixel: too
+    /// few for the quantizer to keep it apart from the opaque white.
+    fn mostly_opaque() -> RgbaImage {
+        let mut image = RgbaImage::from_fn(256, 256, |x, y| {
+            if x < 128 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                let (x, y) = ((x * 255 / 256) as u8, (y * 255 / 256) as u8);
+                Rgba([x, y, x ^ y, 255])
+            }
+        });
+        image.put_pixel(32, 128, Rgba([255, 255, 255, 100]));
+        image
+    }
+
+    #[test]
+    fn gif_keeps_opaque_pixels_that_resemble_transparent_ones() {
+        let gif = fmt(ImageFormat::Gif);
+        let image = mostly_opaque();
+        let mut expected = image.clone();
+        apply_alpha_threshold(&mut expected, DEFAULT_ALPHA_THRESHOLD);
+
+        let bytes = encode(&still(image.clone().into()), &gif).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().image.to_rgba8();
+        assert!(alphas(&out) == alphas(&expected), "still");
+
+        let bytes = encode(&animated(vec![image.clone(), image]), &gif).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().animation.unwrap();
+        assert_eq!(out.frames.len(), 2);
+        for (i, frame) in out.frames.iter().enumerate() {
+            assert!(alphas(frame.buffer()) == alphas(&expected), "frame {i}");
+        }
+    }
+
+    #[test]
+    fn gif_frame_reserves_a_palette_entry_for_transparency() {
+        // `colors` opaque greens and blues, then possibly a transparent pixel.
+        let image = |colors: u32, transparent: bool| {
+            RgbaImage::from_fn(colors + u32::from(transparent), 1, |x, _| {
+                let alpha = if x < colors { 255 } else { 0 };
+                Rgba([0, (x % 256) as u8, (x / 256) as u8, alpha])
+            })
+        };
+        // Colours, any transparency, palette size, whether colours are kept exactly.
+        let cases = [
+            (0, true, 1, true),
+            (255, true, 256, true),
+            (256, true, 256, false),
+            (256, false, 256, true),
+            (257, false, 256, false),
+        ];
+        for (colors, has_transparent, size, exact) in cases {
+            let image = image(colors, has_transparent);
+            let frame = gif_frame(&image, 1).unwrap();
+            let palette = frame.palette.as_ref().unwrap();
+            assert_eq!(palette.len(), size * 3, "{colors} {has_transparent}");
+            assert_eq!(frame.transparent.is_some(), has_transparent);
+            let mut same = true;
+            for (pixel, &index) in image.pixels().zip(frame.buffer.iter()) {
+                assert_eq!(pixel[3] == 0, frame.transparent == Some(index));
+                let entry = &palette[usize::from(index) * 3..][..3];
+                same &= pixel[3] == 0 || entry == &pixel.0[..3];
+            }
+            assert_eq!(same, exact, "{colors} {has_transparent}");
+        }
+    }
+
+    #[test]
+    fn gif_delay_in_hundredths() {
+        let delay = |ms| gif_delay(Delay::from_numer_denom_ms(ms, 1));
+        assert_eq!(delay(0), 0);
+        assert_eq!(delay(100), 10);
+        assert_eq!(delay(u32::MAX), u16::MAX);
+        assert_eq!(gif_delay(Delay::from_numer_denom_ms(100, 3)), 3);
+    }
+
+    #[test]
+    fn other_formats_ignore_the_alpha_threshold() {
+        let png = fmt(ImageFormat::Png);
+        let bytes = super::encode(&still(alpha_row().into()), &png, 200).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().image.to_rgba8();
+        assert_eq!(alphas(&out), ALPHAS);
+    }
+
+    #[test]
+    fn gif_animation_leaves_no_trails() {
+        // An opaque square moving right over a transparent background.
+        let frames: Vec<RgbaImage> = (0..3)
+            .map(|i| {
+                RgbaImage::from_fn(12, 4, |x, _| {
+                    let alpha = if x / 4 == i { 255 } else { 0 };
+                    Rgba([255, 0, 0, alpha])
+                })
+            })
+            .collect();
+        let bytes = encode(&animated(frames.clone()), &fmt(ImageFormat::Gif)).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().animation.unwrap();
+        assert_eq!(out.frames.len(), frames.len());
+        for (i, (frame, expected)) in out.frames.iter().zip(&frames).enumerate() {
+            assert_eq!(alphas(frame.buffer()), alphas(expected), "frame {i}");
+        }
+    }
+
+    #[test]
+    fn losses_of_partial_transparency() {
+        let gif = fmt(ImageFormat::Gif);
+        let partial = still(alpha_row().into());
+        assert_eq!(losses(&partial, &gif), vec![Loss::PartialTransparency]);
+        assert!(losses(&partial, &fmt(ImageFormat::Png)).is_empty());
+        assert!(losses(&still(rgba_image()), &gif).is_empty());
+        assert!(Loss::PartialTransparency.to_string().contains("partial"));
+
+        // Every frame counts, not just the first.
+        let opaque = RgbaImage::from_pixel(8, 1, Rgba([0, 0, 0, 255]));
+        let source = animated(vec![opaque, alpha_row()]);
+        assert_eq!(losses(&source, &gif), vec![Loss::PartialTransparency]);
     }
 
     // --- format lookup and losses ---------------------------------------------------

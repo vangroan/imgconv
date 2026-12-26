@@ -7,13 +7,16 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use eframe::egui::{
-    self, Align2, Button, ColorImage, ComboBox, FontId, Rect, Sense, StrokeKind, TextureHandle,
-    TextureOptions, Vec2,
+    self, Align2, Button, ColorImage, ComboBox, FontId, Rect, Sense, Slider, StrokeKind,
+    TextureHandle, TextureOptions, Vec2,
 };
-use image::{GenericImageView, ImageResult};
+use image::{DynamicImage, GenericImageView, ImageResult, RgbaImage};
 use rfd::{FileDialog, MessageDialog, MessageLevel};
 
-use crate::convert::{Format, Source, encode, format_name, load_image, target_formats};
+use crate::convert::{
+    DEFAULT_ALPHA_THRESHOLD, Format, Source, apply_alpha_threshold, encode, format_name,
+    load_image, partial_alpha_image, target_formats,
+};
 
 const PROMPT: &str = "Drop an image file here\nor click Open…";
 
@@ -56,14 +59,73 @@ pub fn fit_size(image: (u32, u32), area: Vec2) -> Vec2 {
 struct Loaded {
     path: PathBuf,
     source: Arc<Source>,
+    /// The image as loaded, scaled down to fit a texture.
+    preview: RgbaImage,
+    /// The image to show when the alpha threshold is used, scaled down like `preview`: the
+    /// first one written that has partial transparency, so the slider's effect is visible.
+    /// `None` if no target format loses partial transparency the image has.
+    threshold_preview: Option<RgbaImage>,
+    /// What the window shows: `preview`, or `threshold_preview` with the threshold applied.
     texture: TextureHandle,
     targets: Vec<Format>,
     selected: usize,
+    alpha_threshold: u8,
 }
 
 impl Loaded {
     fn format(&self) -> Option<Format> {
         self.targets.get(self.selected).copied()
+    }
+
+    /// Whether the alpha threshold affects converting to the selected format.
+    fn uses_alpha_threshold(&self) -> bool {
+        self.threshold_preview.is_some() && self.format().is_some_and(|f| f.binary_alpha())
+    }
+
+    /// The preview for the selected format and alpha threshold.
+    fn current_preview(&self) -> ColorImage {
+        match &self.threshold_preview {
+            Some(image) if self.uses_alpha_threshold() => {
+                preview_image(image, Some(self.alpha_threshold))
+            }
+            _ => preview_image(&self.preview, None),
+        }
+    }
+
+    /// Redraw the preview after the format or the alpha threshold changed.
+    fn update_texture(&mut self) {
+        if self.threshold_preview.is_none() {
+            return; // the preview is always the image as loaded
+        }
+        self.texture
+            .set(self.current_preview(), TextureOptions::LINEAR);
+    }
+}
+
+/// Convert an image to RGBA, scaled down if it is too large for a texture.
+fn scale_to_texture(image: &DynamicImage) -> RgbaImage {
+    if image.width() > MAX_TEXTURE_SIDE || image.height() > MAX_TEXTURE_SIDE {
+        image
+            .thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE)
+            .to_rgba8()
+    } else {
+        image.to_rgba8()
+    }
+}
+
+/// The preview to show, with the alpha threshold applied if there is one.
+///
+/// The threshold is applied after scaling down, to keep the slider responsive, so the
+/// edges of images larger than `MAX_TEXTURE_SIDE` are approximate.
+fn preview_image(preview: &RgbaImage, alpha_threshold: Option<u8>) -> ColorImage {
+    let size = [preview.width() as usize, preview.height() as usize];
+    match alpha_threshold {
+        None => ColorImage::from_rgba_unmultiplied(size, preview.as_raw()),
+        Some(threshold) => {
+            let mut image = preview.clone();
+            apply_alpha_threshold(&mut image, threshold);
+            ColorImage::from_rgba_unmultiplied(size, image.as_raw())
+        }
     }
 }
 
@@ -91,6 +153,7 @@ struct App {
 enum Action {
     Open,
     FormatChanged,
+    ThresholdChanged,
     Convert,
     Save,
 }
@@ -123,32 +186,32 @@ impl App {
             }
         };
 
-        let preview = if source.image.width() > MAX_TEXTURE_SIDE
-            || source.image.height() > MAX_TEXTURE_SIDE
-        {
-            source
-                .image
-                .thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE)
-                .to_rgba8()
-        } else {
-            source.image.to_rgba8()
-        };
-        let size = [preview.width() as usize, preview.height() as usize];
+        let preview = scale_to_texture(&source.image);
         let texture = ctx.load_texture(
             "preview",
-            ColorImage::from_rgba_unmultiplied(size, preview.as_raw()),
+            preview_image(&preview, None),
             TextureOptions::LINEAR,
         );
+        let targets = target_formats(source.format);
+        let threshold_preview = targets
+            .iter()
+            .find_map(|f| partial_alpha_image(&source, f))
+            .map(|image| scale_to_texture(&image.into_owned().into()));
 
         self.discard_converted();
         self.status.clear();
-        self.loaded = Some(Loaded {
+        let mut loaded = Loaded {
             path,
-            targets: target_formats(source.format),
             source: Arc::new(source),
+            preview,
+            threshold_preview,
             texture,
+            targets,
             selected: 0,
-        });
+            alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
+        };
+        loaded.update_texture();
+        self.loaded = Some(loaded);
     }
 
     fn discard_converted(&mut self) {
@@ -168,11 +231,12 @@ impl App {
             return;
         };
         let source = Arc::clone(&loaded.source);
+        let alpha_threshold = loaded.alpha_threshold;
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
             // The receiver is gone if the conversion was discarded; nothing to do then.
-            let _ = sender.send(encode(&source, &format));
+            let _ = sender.send(encode(&source, &format, alpha_threshold));
             ctx.request_repaint();
         });
         self.discard_converted();
@@ -309,6 +373,25 @@ impl App {
                 ui.spinner();
             }
         });
+        if let Some(loaded) = &mut self.loaded
+            && loaded.uses_alpha_threshold()
+        {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let label = ui.label("Transparency threshold:");
+                let slider = ui
+                    .add(Slider::new(&mut loaded.alpha_threshold, 1..=u8::MAX))
+                    .labelled_by(label.id)
+                    .on_hover_text(format!(
+                        "{} has no partial transparency. Pixels with an alpha below this \
+                         become transparent, and the rest opaque.",
+                        loaded.format().map_or("", |f| f.label)
+                    ));
+                if slider.changed() {
+                    action = Some(Action::ThresholdChanged);
+                }
+            });
+        }
         ui.add_space(4.0);
         ui.weak(&self.status);
         action
@@ -369,9 +452,12 @@ impl eframe::App for App {
         }
         match action {
             Some(Action::Open) => self.browse(&ctx),
-            Some(Action::FormatChanged) => {
+            Some(Action::FormatChanged | Action::ThresholdChanged) => {
                 self.discard_converted();
                 self.status.clear();
+                if let Some(loaded) = &mut self.loaded {
+                    loaded.update_texture();
+                }
             }
             Some(Action::Convert) => self.start_conversion(&ctx),
             Some(Action::Save) => self.save(),
@@ -407,6 +493,73 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::{Animation, find_format};
+    use image::{Frame, ImageFormat, Rgba};
+
+    /// Load a one-pixel PNG with the given alpha, without opening a window.
+    fn load_pixel(alpha: u8) -> Loaded {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, alpha]))
+            .save(&path)
+            .unwrap();
+        let mut app = App::default();
+        app.load(&egui::Context::default(), path);
+        app.loaded.unwrap()
+    }
+
+    #[test]
+    fn threshold_is_used_only_for_gif_with_partial_alpha() {
+        for (alpha, partial) in [(0, false), (100, true), (255, false)] {
+            let mut loaded = load_pixel(alpha);
+            assert_eq!(loaded.alpha_threshold, DEFAULT_ALPHA_THRESHOLD);
+            for index in 0..loaded.targets.len() {
+                loaded.selected = index;
+                let is_gif = loaded.format().unwrap().format == ImageFormat::Gif;
+                assert_eq!(loaded.uses_alpha_threshold(), partial && is_gif, "{alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_applies_the_threshold() {
+        let preview = RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 100]));
+        let alpha = |threshold| preview_image(&preview, threshold).pixels()[0].a();
+        assert_eq!(alpha(None), 100);
+        assert_eq!(alpha(Some(100)), 255);
+        assert_eq!(alpha(Some(101)), 0);
+    }
+
+    #[test]
+    fn threshold_preview_shows_the_first_frame_with_partial_alpha() {
+        let frames = [[255, 0, 0, 255], [0, 255, 0, 100], [0, 0, 255, 50]]
+            .map(|pixel| Frame::new(RgbaImage::from_pixel(1, 1, Rgba(pixel))));
+        let source = Source {
+            format: None,
+            image: frames[0].buffer().clone().into(),
+            animation: Some(Animation {
+                frames: frames.into(),
+                plays: 0,
+            }),
+        };
+        let png = find_format("png").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, encode(&source, &png, 128).unwrap()).unwrap();
+        let mut app = App::default();
+        app.load(&egui::Context::default(), path);
+        let mut loaded = app.loaded.unwrap();
+
+        for index in 0..loaded.targets.len() {
+            loaded.selected = index;
+            let is_gif = loaded.format().unwrap().format == ImageFormat::Gif;
+            for (threshold, gif_pixel) in [(100, [0, 255, 0, 255]), (101, [0, 0, 0, 0])] {
+                loaded.alpha_threshold = threshold;
+                let expected = if is_gif { gif_pixel } else { [255, 0, 0, 255] };
+                assert_eq!(loaded.current_preview().pixels()[0].to_array(), expected);
+            }
+        }
+    }
 
     #[test]
     fn format_sizes() {
