@@ -142,7 +142,7 @@ impl fmt::Display for Loss {
 /// What converting `source` to `fmt` loses, as `encode` writes it.
 pub fn losses(source: &Source, fmt: &Format) -> Vec<Loss> {
     let mut losses = Vec::new();
-    if source.animation.is_some() && written_animation(source, fmt).is_none() {
+    if loses_animation(source, fmt) {
         losses.push(Loss::Animation);
     }
     if !fmt.alpha && is_transparent(&source.image) {
@@ -152,6 +152,11 @@ pub fn losses(source: &Source, fmt: &Format) -> Vec<Loss> {
         losses.push(Loss::PartialTransparency);
     }
     losses
+}
+
+/// Whether converting `source` to `fmt` writes only the still image of an animation.
+pub fn loses_animation(source: &Source, fmt: &Format) -> bool {
+    source.animation.is_some() && written_animation(source, fmt).is_none()
 }
 
 /// Whether the alpha threshold makes a difference when converting `source` to `fmt`:
