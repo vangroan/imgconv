@@ -1,21 +1,23 @@
 //! Image format conversion, shared by the GUI and CLI front ends.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::Path;
 
+use color_quant::NeuQuant;
 use image::codecs::avif::AvifEncoder;
-use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
+use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::codecs::webp::WebPDecoder;
-use image::error::{EncodingError, ImageFormatHint};
+use image::error::{EncodingError, ImageFormatHint, ParameterError, ParameterErrorKind};
 use image::imageops::FilterType;
 use image::metadata::LoopCount;
 use image::{
     AnimationDecoder, Delay, DynamicImage, Frame, ImageError, ImageFormat, ImageReader,
-    ImageResult, RgbImage, RgbaImage,
+    ImageResult, RgbImage, Rgba, RgbaImage,
 };
 
 /// The alpha threshold to use unless the user picks another; see [`encode`].
@@ -318,11 +320,13 @@ fn gif_plays(bytes: &[u8]) -> u32 {
 
 /// Return the GIF repeat setting that plays `plays` times, or `None` to write no
 /// loop count, which plays once.
-fn gif_repeat(plays: u32) -> Option<Repeat> {
+fn gif_repeat(plays: u32) -> Option<gif::Repeat> {
     match plays {
-        0 => Some(Repeat::Infinite),
+        0 => Some(gif::Repeat::Infinite),
         1 => None,
-        n => Some(Repeat::Finite(u16::try_from(n - 1).unwrap_or(u16::MAX))),
+        n => Some(gif::Repeat::Finite(
+            u16::try_from(n - 1).unwrap_or(u16::MAX),
+        )),
     }
 }
 
@@ -419,6 +423,10 @@ fn write_still(image: &DynamicImage, fmt: &Format) -> ImageResult<Vec<u8>> {
         ImageFormat::Pnm => image.write_with_encoder(
             PnmEncoder::new(&mut out).with_subtype(PnmSubtype::Pixmap(SampleEncoding::Binary)),
         )?,
+        ImageFormat::Gif if has_alpha(image) => {
+            let frame = gif_frame(&image.to_rgba8(), 1)?;
+            return write_gif([Ok(frame)], None);
+        }
         // Speed and quality as Pillow uses; the crate's default speed is much slower.
         ImageFormat::Avif => {
             image.write_with_encoder(AvifEncoder::new_with_speed_quality(&mut out, 6, 75))?;
@@ -435,20 +443,138 @@ fn encode_still(image: &DynamicImage, fmt: &Format, alpha_threshold: u8) -> Imag
 }
 
 fn encode_gif(animation: &Animation, alpha_threshold: u8) -> ImageResult<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        // Speed 10 of 1..=30: the default, 1, takes very long on large animations.
-        let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
-        if let Some(repeat) = gif_repeat(animation.plays) {
-            encoder.set_repeat(repeat)?;
+    let frames = animation.frames.iter().map(|frame| {
+        let mut buffer = frame.buffer().clone();
+        apply_alpha_threshold(&mut buffer, alpha_threshold);
+        // Speed 10 of 1..=30: the best quality, 1, takes very long on large animations.
+        let mut gif_frame = gif_frame(&buffer, 10)?;
+        gif_frame.delay = gif_delay(frame.delay());
+        Ok(gif_frame)
+    });
+    write_gif(frames, gif_repeat(animation.plays))
+}
+
+/// Return a GIF frame delay, in hundredths of a second, close to `delay`.
+fn gif_delay(delay: Delay) -> u16 {
+    let (numer, denom) = delay.numer_denom_ms();
+    u16::try_from(numer / denom.max(1) / 10).unwrap_or(u16::MAX)
+}
+
+/// Convert an image to a GIF frame with its own palette.
+///
+/// Pixels with an alpha of 0 become transparent, and all others opaque. If there are too
+/// many colours they are approximated; `speed` (1..=30) trades quality for speed.
+///
+/// The `gif` crate can do this too, but when it approximates colours it may give
+/// transparent and opaque pixels the same palette entry, making both transparent. Here
+/// transparent pixels have an entry to themselves.
+fn gif_frame(image: &RgbaImage, speed: i32) -> ImageResult<gif::Frame<'static>> {
+    let (Ok(width), Ok(height)) = (u16::try_from(image.width()), u16::try_from(image.height()))
+    else {
+        return Err(ImageError::Parameter(ParameterError::from_kind(
+            ParameterErrorKind::DimensionMismatch,
+        )));
+    };
+
+    let has_transparent = image.pixels().any(|p| p[3] == 0);
+    let max_colors = if has_transparent { 255 } else { 256 };
+    let (mut palette, mut indices) = exact_palette(image, max_colors)
+        .unwrap_or_else(|| reduced_palette(image, max_colors, speed));
+
+    let mut transparent = None;
+    if has_transparent {
+        // At most 255 colours of 3 bytes each come before this entry.
+        let index = (palette.len() / 3) as u8;
+        palette.extend([0, 0, 0]);
+        for (out, pixel) in indices.iter_mut().zip(image.pixels()) {
+            if pixel[3] == 0 {
+                *out = index;
+            }
         }
-        encoder.encode_frames(animation.frames.iter().map(|frame| {
-            let mut buffer = frame.buffer().clone();
-            apply_alpha_threshold(&mut buffer, alpha_threshold);
-            Frame::from_parts(buffer, frame.left(), frame.top(), frame.delay())
-        }))?;
+        transparent = Some(index);
     }
+
+    let mut frame = gif::Frame::from_palette_pixels(width, height, indices, palette, transparent);
+    // Clear each frame before the next, so none shows through transparent pixels.
+    frame.dispose = gif::DisposalMethod::Background;
+    Ok(frame)
+}
+
+/// Return an RGB palette of the exact colours of the non-transparent pixels, and each
+/// pixel's index in it, or `None` if there are more than `max_colors` (at most 256).
+///
+/// Transparent pixels get index 0.
+fn exact_palette(image: &RgbaImage, max_colors: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut palette = Vec::new();
+    let mut indices = Vec::with_capacity(image.pixels().len());
+    let mut lookup = BTreeMap::new();
+    for &Rgba([r, g, b, a]) in image.pixels() {
+        if a == 0 {
+            indices.push(0);
+            continue;
+        }
+        let next = lookup.len();
+        let index = *lookup.entry([r, g, b]).or_insert(next);
+        if index == next {
+            if next == max_colors {
+                return None;
+            }
+            palette.extend([r, g, b]);
+        }
+        indices.push(index as u8);
+    }
+    Some((palette, indices))
+}
+
+/// Return an RGB palette of `colors` colours (at most 256) that approximates the
+/// non-transparent pixels, and each pixel's index in it.
+///
+/// Transparent pixels do not affect the palette, and get index 0.
+fn reduced_palette(image: &RgbaImage, colors: usize, speed: i32) -> (Vec<u8>, Vec<u8>) {
+    let opaque: Vec<u8> = image
+        .pixels()
+        .filter(|p| p[3] != 0)
+        .flat_map(|p| [p[0], p[1], p[2], u8::MAX])
+        .collect();
+    let quantizer = NeuQuant::new(speed, colors, &opaque);
+    let indices = image
+        .pixels()
+        .map(|p| match p[3] {
+            0 => 0,
+            _ => quantizer.index_of(&[p[0], p[1], p[2], u8::MAX]) as u8,
+        })
+        .collect();
+    (quantizer.color_map_rgb(), indices)
+}
+
+/// Write frames as a GIF of the first frame's size; `repeat: None` writes no loop count.
+fn write_gif(
+    frames: impl IntoIterator<Item = ImageResult<gif::Frame<'static>>>,
+    repeat: Option<gif::Repeat>,
+) -> ImageResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut frames = frames.into_iter().peekable();
+    let (width, height) = match frames.peek() {
+        Some(Ok(frame)) => (frame.width, frame.height),
+        // An error is returned by the loop below.
+        _ => (0, 0),
+    };
+    let mut encoder = gif::Encoder::new(&mut out, width, height, &[]).map_err(gif_error)?;
+    if let Some(repeat) = repeat {
+        encoder.set_repeat(repeat).map_err(gif_error)?;
+    }
+    for frame in frames {
+        encoder.write_frame(&frame?).map_err(gif_error)?;
+    }
+    drop(encoder);
     Ok(out)
+}
+
+fn gif_error(err: gif::EncodingError) -> ImageError {
+    ImageError::Encoding(EncodingError::new(
+        ImageFormatHint::Exact(ImageFormat::Gif),
+        err,
+    ))
 }
 
 fn png_error(err: png::EncodingError) -> ImageError {
@@ -536,7 +662,8 @@ pub fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{GenericImageView, ImageBuffer, Luma, LumaA, Rgb, Rgba};
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{GenericImageView, ImageBuffer, Luma, LumaA, Rgb};
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -830,12 +957,12 @@ mod tests {
 
     #[test]
     fn gif_repeat_for_plays() {
-        assert!(matches!(gif_repeat(0), Some(Repeat::Infinite)));
+        assert!(matches!(gif_repeat(0), Some(gif::Repeat::Infinite)));
         assert!(gif_repeat(1).is_none());
-        assert!(matches!(gif_repeat(3), Some(Repeat::Finite(2))));
+        assert!(matches!(gif_repeat(3), Some(gif::Repeat::Finite(2))));
         assert!(matches!(
             gif_repeat(100_000),
-            Some(Repeat::Finite(u16::MAX))
+            Some(gif::Repeat::Finite(u16::MAX))
         ));
     }
 
@@ -1132,6 +1259,82 @@ mod tests {
         let bytes = encode(&still(image.into()), &fmt(ImageFormat::Gif)).unwrap();
         let out = load_bytes(&bytes, None).unwrap().image.to_rgba8();
         assert_eq!(alphas(&out), alphas(&expected));
+    }
+
+    /// Left half opaque white, right half many-coloured, with one soft white pixel: too
+    /// few for the quantizer to keep it apart from the opaque white.
+    fn mostly_opaque() -> RgbaImage {
+        let mut image = RgbaImage::from_fn(256, 256, |x, y| {
+            if x < 128 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                let (x, y) = ((x * 255 / 256) as u8, (y * 255 / 256) as u8);
+                Rgba([x, y, x ^ y, 255])
+            }
+        });
+        image.put_pixel(32, 128, Rgba([255, 255, 255, 100]));
+        image
+    }
+
+    #[test]
+    fn gif_keeps_opaque_pixels_that_resemble_transparent_ones() {
+        let gif = fmt(ImageFormat::Gif);
+        let image = mostly_opaque();
+        let mut expected = image.clone();
+        apply_alpha_threshold(&mut expected, DEFAULT_ALPHA_THRESHOLD);
+
+        let bytes = encode(&still(image.clone().into()), &gif).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().image.to_rgba8();
+        assert!(alphas(&out) == alphas(&expected), "still");
+
+        let bytes = encode(&animated(vec![image.clone(), image]), &gif).unwrap();
+        let out = load_bytes(&bytes, None).unwrap().animation.unwrap();
+        assert_eq!(out.frames.len(), 2);
+        for (i, frame) in out.frames.iter().enumerate() {
+            assert!(alphas(frame.buffer()) == alphas(&expected), "frame {i}");
+        }
+    }
+
+    #[test]
+    fn gif_frame_reserves_a_palette_entry_for_transparency() {
+        // `colors` opaque greens and blues, then possibly a transparent pixel.
+        let image = |colors: u32, transparent: bool| {
+            RgbaImage::from_fn(colors + u32::from(transparent), 1, |x, _| {
+                let alpha = if x < colors { 255 } else { 0 };
+                Rgba([0, (x % 256) as u8, (x / 256) as u8, alpha])
+            })
+        };
+        // Colours, any transparency, palette size, whether colours are kept exactly.
+        let cases = [
+            (0, true, 1, true),
+            (255, true, 256, true),
+            (256, true, 256, false),
+            (256, false, 256, true),
+            (257, false, 256, false),
+        ];
+        for (colors, has_transparent, size, exact) in cases {
+            let image = image(colors, has_transparent);
+            let frame = gif_frame(&image, 1).unwrap();
+            let palette = frame.palette.as_ref().unwrap();
+            assert_eq!(palette.len(), size * 3, "{colors} {has_transparent}");
+            assert_eq!(frame.transparent.is_some(), has_transparent);
+            let mut same = true;
+            for (pixel, &index) in image.pixels().zip(frame.buffer.iter()) {
+                assert_eq!(pixel[3] == 0, frame.transparent == Some(index));
+                let entry = &palette[usize::from(index) * 3..][..3];
+                same &= pixel[3] == 0 || entry == &pixel.0[..3];
+            }
+            assert_eq!(same, exact, "{colors} {has_transparent}");
+        }
+    }
+
+    #[test]
+    fn gif_delay_in_hundredths() {
+        let delay = |ms| gif_delay(Delay::from_numer_denom_ms(ms, 1));
+        assert_eq!(delay(0), 0);
+        assert_eq!(delay(100), 10);
+        assert_eq!(delay(u32::MAX), u16::MAX);
+        assert_eq!(gif_delay(Delay::from_numer_denom_ms(100, 3)), 3);
     }
 
     #[test]
