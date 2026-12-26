@@ -14,8 +14,8 @@ use image::{DynamicImage, GenericImageView, ImageResult, RgbaImage};
 use rfd::{FileDialog, MessageDialog, MessageLevel};
 
 use crate::convert::{
-    DEFAULT_ALPHA_THRESHOLD, Format, Source, apply_alpha_threshold, encode, format_name,
-    load_image, partial_alpha_image, target_formats,
+    DEFAULT_ALPHA_THRESHOLD, Format, Loss, Source, apply_alpha_threshold, encode, format_name,
+    load_image, loses_animation, partial_alpha_image, target_formats,
 };
 
 const PROMPT: &str = "Drop an image file here\nor click Open…";
@@ -80,6 +80,13 @@ impl Loaded {
     /// Whether the alpha threshold affects converting to the selected format.
     fn uses_alpha_threshold(&self) -> bool {
         self.threshold_preview.is_some() && self.format().is_some_and(|f| f.binary_alpha())
+    }
+
+    /// The notice to show if converting to the selected format drops the animation.
+    fn animation_notice(&self) -> Option<String> {
+        let format = self.format()?;
+        loses_animation(&self.source, &format)
+            .then(|| format!("⚠ {}: {}.", format.label, Loss::Animation))
     }
 
     /// The preview for the selected format and alpha threshold.
@@ -392,6 +399,10 @@ impl App {
                 }
             });
         }
+        if let Some(notice) = self.loaded.as_ref().and_then(Loaded::animation_notice) {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
         ui.add_space(4.0);
         ui.weak(&self.status);
         action
@@ -496,8 +507,29 @@ mod tests {
     use crate::convert::{Animation, find_format};
     use image::{Frame, ImageFormat, Rgba};
 
+    /// Load an animated PNG with a one-pixel frame of each colour, without opening a
+    /// window.
+    fn load_animation(pixels: &[[u8; 4]]) -> App {
+        let frames: Vec<Frame> = pixels
+            .iter()
+            .map(|&pixel| Frame::new(RgbaImage::from_pixel(1, 1, Rgba(pixel))))
+            .collect();
+        let source = Source {
+            format: None,
+            image: frames[0].buffer().clone().into(),
+            animation: Some(Animation { frames, plays: 0 }),
+        };
+        let png = find_format("png").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, encode(&source, &png, 128).unwrap()).unwrap();
+        let mut app = App::default();
+        app.load(&egui::Context::default(), path);
+        app
+    }
+
     /// Load a one-pixel PNG with the given alpha, without opening a window.
-    fn load_pixel(alpha: u8) -> Loaded {
+    fn load_pixel(alpha: u8) -> App {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.png");
         RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, alpha]))
@@ -505,13 +537,41 @@ mod tests {
             .unwrap();
         let mut app = App::default();
         app.load(&egui::Context::default(), path);
-        app.loaded.unwrap()
+        app
+    }
+
+    #[test]
+    fn info_shows_the_frame_count_only_for_animations() {
+        let animated = load_animation(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        assert_eq!(
+            animated.info_text(),
+            "a.png  —  PNG, 1 x 1, Rgba8, 2 frames"
+        );
+        assert_eq!(load_pixel(255).info_text(), "a.png  —  PNG, 1 x 1, Rgba8");
+    }
+
+    #[test]
+    fn notice_is_shown_only_when_an_animation_is_lost() {
+        let animated = load_animation(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        for (app, is_animated) in [(animated, true), (load_pixel(255), false)] {
+            let mut loaded = app.loaded.unwrap();
+            for index in 0..loaded.targets.len() {
+                loaded.selected = index;
+                let format = loaded.format().unwrap();
+                assert_eq!(
+                    loaded.animation_notice().is_some(),
+                    is_animated && !format.animated,
+                    "{}",
+                    format.label
+                );
+            }
+        }
     }
 
     #[test]
     fn threshold_is_used_only_for_gif_with_partial_alpha() {
         for (alpha, partial) in [(0, false), (100, true), (255, false)] {
-            let mut loaded = load_pixel(alpha);
+            let mut loaded = load_pixel(alpha).loaded.unwrap();
             assert_eq!(loaded.alpha_threshold, DEFAULT_ALPHA_THRESHOLD);
             for index in 0..loaded.targets.len() {
                 loaded.selected = index;
@@ -532,22 +592,7 @@ mod tests {
 
     #[test]
     fn threshold_preview_shows_the_first_frame_with_partial_alpha() {
-        let frames = [[255, 0, 0, 255], [0, 255, 0, 100], [0, 0, 255, 50]]
-            .map(|pixel| Frame::new(RgbaImage::from_pixel(1, 1, Rgba(pixel))));
-        let source = Source {
-            format: None,
-            image: frames[0].buffer().clone().into(),
-            animation: Some(Animation {
-                frames: frames.into(),
-                plays: 0,
-            }),
-        };
-        let png = find_format("png").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.png");
-        std::fs::write(&path, encode(&source, &png, 128).unwrap()).unwrap();
-        let mut app = App::default();
-        app.load(&egui::Context::default(), path);
+        let app = load_animation(&[[255, 0, 0, 255], [0, 255, 0, 100], [0, 0, 255, 50]]);
         let mut loaded = app.loaded.unwrap();
 
         for index in 0..loaded.targets.len() {
