@@ -10,7 +10,10 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 
-use crate::convert::{FORMATS, Format, encode, find_format, format_for_path, load_image, losses};
+use crate::convert::{
+    DEFAULT_ALPHA_THRESHOLD, FORMATS, Format, encode, find_format, format_for_path, load_image,
+    losses,
+};
 
 const EXAMPLES: &str = "\
 Examples:
@@ -35,6 +38,16 @@ pub struct Cli {
     /// in a slash [default: next to each input]
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<PathBuf>,
+
+    /// For GIF, which has no partial transparency: pixels with an alpha below this
+    /// (1-255) become transparent, and the rest opaque
+    #[arg(
+        long,
+        value_name = "ALPHA",
+        default_value_t = DEFAULT_ALPHA_THRESHOLD,
+        value_parser = clap::value_parser!(u8).range(1..)
+    )]
+    pub alpha_threshold: u8,
 
     /// Overwrite existing files
     #[arg(short, long)]
@@ -169,6 +182,7 @@ enum Output<'a> {
 struct Plan<'a> {
     format: Format,
     output: Output<'a>,
+    alpha_threshold: u8,
     force: bool,
 }
 
@@ -221,6 +235,7 @@ impl<'a> Plan<'a> {
         Ok(Self {
             format,
             output,
+            alpha_threshold: cli.alpha_threshold,
             force: cli.force,
         })
     }
@@ -265,7 +280,8 @@ impl<'a> Plan<'a> {
         if !self.force && dest.exists() {
             return Err(exists());
         }
-        let bytes = encode(&source, fmt).map_err(|e| format!("cannot convert: {e}"))?;
+        let bytes = encode(&source, fmt, self.alpha_threshold)
+            .map_err(|e| format!("cannot convert: {e}"))?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -638,6 +654,35 @@ mod tests {
     }
 
     #[test]
+    fn alpha_threshold_option() {
+        let threshold = |list: &[&str]| parse_args(args(list)).map(|cli| cli.alpha_threshold);
+        assert_eq!(threshold(&["a.png"]).unwrap(), DEFAULT_ALPHA_THRESHOLD);
+        assert_eq!(threshold(&["a.png", "--alpha-threshold=1"]).unwrap(), 1);
+        for bad in ["0", "256", "-1", "x"] {
+            let arg = format!("--alpha-threshold={bad}");
+            let err = threshold(&["a.png", &arg]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ValueValidation, "{bad}");
+        }
+    }
+
+    #[test]
+    fn alpha_threshold_applies_to_gif() {
+        let dir = tempdir().unwrap();
+        let png = dir.path().join("t.png");
+        RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 100]))
+            .save(&png)
+            .unwrap();
+        for (threshold, alpha) in [("100", 255), ("101", 0)] {
+            let (code, _, err) =
+                run_args(&[s(&png), "-t", "gif", "-f", "--alpha-threshold", threshold]);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.contains("warning: partial transparency"), "{err}");
+            let out = image::open(dir.path().join("t.gif")).unwrap().to_rgba8();
+            assert_eq!(out.get_pixel(0, 0)[3], alpha, "{threshold}");
+        }
+    }
+
+    #[test]
     fn quiet_still_prints_errors() {
         let (dir, _) = with_png();
         let missing = dir.path().join("missing.png");
@@ -653,6 +698,7 @@ mod tests {
         let plan = |output| Plan {
             format: fmt,
             output,
+            alpha_threshold: DEFAULT_ALPHA_THRESHOLD,
             force: false,
         };
         let input = Path::new("in/a.b.png");

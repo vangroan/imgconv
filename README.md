@@ -21,6 +21,7 @@ Download it from [itch.io](https://vangroan.itch.io/imgconv) or the [releases](h
 imgconv photo.png --to webp            # write photo.webp next to photo.png
 imgconv photo.png -o out/thumb.jpg     # take the format from the extension
 imgconv *.bmp --to png -o converted/   # convert several files into a folder
+imgconv logo.png --to gif --alpha-threshold 64   # keep more of the soft edges
 imgconv --list-formats                 # the formats imgconv can write
 imgconv --gui                          # open the GUI
 ```
@@ -29,6 +30,11 @@ imgconv --gui                          # open the GUI
 when the target format can't keep an animation or transparency. It exits with 0
 if every file converted, 1 if any failed, and 2 for a usage error. Run
 `imgconv --help` for every option.
+
+GIF has no partial transparency, so pixels with an alpha below a threshold become
+fully transparent and the rest fully opaque. The threshold is 128 unless you pass
+`--alpha-threshold` (1 to 255). The GUI shows a slider for it, with a live preview,
+when you convert an image with partly transparent pixels to GIF.
 
 From a checkout, run it with Cargo:
 
