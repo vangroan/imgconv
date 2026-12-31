@@ -139,5 +139,7 @@ jobs:
             exit 1
           fi
           7z x ./*.zip -oitch
+          # Without a manifest, the itch.io app would launch the CLI instead of the GUI.
+          printf '[[actions]]\nname = "play"\npath = "imgconv-gui.exe"\n' > itch/.itch.toml
           "$(cygpath "$RUNNER_TEMP")/butler/butler.exe" push itch vangroan/imgconv:windows \
             --userversion "${GITHUB_REF_NAME#v}"
