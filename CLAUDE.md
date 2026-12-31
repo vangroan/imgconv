@@ -18,6 +18,9 @@ GUI and CLI app that converts image files between formats.
 - `src/gui.rs` — eframe app.
 - `src/main.rs` — `imgconv` binary (CLI).
 - `src/bin/imgconv-gui.rs` — `imgconv-gui` binary (GUI, no console window on Windows).
+- `build.rs` — embeds the version info and `assets/icon.ico` in the Windows executables.
+- `.cargo/config.toml` — links the C runtime statically on Windows.
+- `.github/workflows/release.yml` — builds the Windows zip and publishes it for `v*` tags.
 - `about.toml`, `about.hbs` — `cargo about` config and template for third-party licences.
 
 ## Commands
@@ -31,8 +34,28 @@ cargo clippy --all-targets -- -D warnings      # lint
 cargo test                                     # run tests
 
 # third-party licence report (needs `cargo install cargo-about`)
-cargo about generate about.hbs -o license.html
+cargo about generate --locked --fail about.hbs -o license.html
 ```
+
+## Releases
+
+Versions follow SemVer and live only in `Cargo.toml`: major for a breaking CLI change, minor
+for new formats or features, patch for fixes. Staying on 0.x for now.
+
+1. Bump `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and merge to `main`.
+2. Try the build without releasing: `gh workflow run release.yml`. The zip is attached to the
+   run as an artifact. Smoke test it: the GUI opens without a console, the CLI converts a few
+   files including an animation, and About > Third-party notices opens.
+3. Tag the merged commit and push the tag: `git tag vX.Y.Z`, then `git push origin vX.Y.Z`.
+   The workflow fails if the tag and the `Cargo.toml` version differ. A version with a
+   suffix, such as `0.3.0-rc.1`, is published as a pre-release.
+
+Never move or reuse a release tag; fix a bad release with a new patch version.
+
+To build the executables locally, run `cargo build --release --locked`. The zip also holds
+`license.html`, `LICENSE-MIT`, `LICENSE-APACHE` and `license-rust.html`, which is the Rust
+toolchain's own `share/doc/rust/COPYRIGHT-library.html` (`cargo about` doesn't cover the
+standard library).
 
 ## Conventions
 

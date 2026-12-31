@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Align2, Button, ColorImage, ComboBox, FontId, Rect, Sense, Slider, StrokeKind,
     TextureHandle, TextureOptions, Vec2,
 };
-use image::{DynamicImage, GenericImageView, ImageResult, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageResult, RgbaImage};
 use rfd::{FileDialog, MessageDialog, MessageLevel};
 
 use crate::convert::{
@@ -19,6 +19,14 @@ use crate::convert::{
 };
 
 const PROMPT: &str = "Drop an image file here\nor click Open…";
+
+/// The window icon; `build.rs` embeds the same one in the Windows executables.
+const ICON: &[u8] = include_bytes!("../assets/icon.ico");
+
+const REPOSITORY: &str = "https://github.com/vangroan/imgconv";
+
+/// The third-party notices, which releases ship next to the executable.
+const NOTICES_FILE: &str = "license.html";
 
 /// Preview textures larger than this on either side are scaled down when loaded.
 const MAX_TEXTURE_SIDE: u32 = 2048;
@@ -53,6 +61,23 @@ pub fn fit_size(image: (u32, u32), area: Vec2) -> Vec2 {
     }
     let scale = (area.x / size.x).min(area.y / size.y).clamp(0.0, 1.0);
     size * scale
+}
+
+/// The path of the third-party notices in `dir`, or `None` if they are not there.
+fn find_notices(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join(NOTICES_FILE);
+    path.is_file().then_some(path)
+}
+
+/// Decode the window icon.
+fn window_icon() -> ImageResult<egui::IconData> {
+    let icon = image::load_from_memory_with_format(ICON, ImageFormat::Ico)?.into_rgba8();
+    let (width, height) = icon.dimensions();
+    Ok(egui::IconData {
+        rgba: icon.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// The image the window shows and converts.
@@ -148,12 +173,61 @@ struct Converted {
     bytes: Vec<u8>,
 }
 
+/// The open About dialog.
+struct About {
+    /// Where the third-party notices are, if they were found.
+    notices: Option<PathBuf>,
+}
+
+impl About {
+    fn new() -> Self {
+        let exe = std::env::current_exe().ok();
+        Self {
+            notices: exe.as_deref().and_then(Path::parent).and_then(find_notices),
+        }
+    }
+
+    /// Draw the dialog. Returns whether it was closed.
+    fn show(&self, ctx: &egui::Context) -> bool {
+        let modal = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
+            ui.set_width(280.0);
+            ui.heading("imgconv");
+            ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
+            ui.add_space(8.0);
+            ui.label("Converts image files between formats.");
+            ui.label("Licensed under MIT or Apache-2.0.");
+            ui.add_space(8.0);
+            ui.hyperlink_to("Source code", REPOSITORY);
+            let link = ui
+                .add_enabled(
+                    self.notices.is_some(),
+                    egui::Link::new("Third-party notices"),
+                )
+                .on_disabled_hover_text(format!(
+                    "{NOTICES_FILE} is not in the same folder as the program."
+                ));
+            if link.clicked()
+                && let Some(path) = &self.notices
+                // Not egui's `open_url`: it uses the browser's handler for http links,
+                // which may not open local files, and it only logs errors.
+                && let Err(err) = open::that_detached(path)
+            {
+                show_error("Cannot open the notices", &err.to_string());
+            }
+            ui.add_space(8.0);
+            ui.button("Close").clicked()
+        });
+        modal.inner || modal.should_close()
+    }
+}
+
 #[derive(Default)]
 struct App {
     loaded: Option<Loaded>,
     job: Option<Job>,
     converted: Option<Converted>,
     status: String,
+    about: Option<About>,
 }
 
 /// What the user asked for this frame, acted on once the UI is drawn.
@@ -163,6 +237,7 @@ enum Action {
     ThresholdChanged,
     Convert,
     Save,
+    About,
 }
 
 fn show_error(title: &str, message: &str) {
@@ -376,6 +451,9 @@ impl App {
             {
                 action = Some(Action::Save);
             }
+            if ui.button("About").clicked() {
+                action = Some(Action::About);
+            }
             if converting {
                 ui.spinner();
             }
@@ -455,6 +533,10 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
 
+        if self.about.as_ref().is_some_and(|about| about.show(&ctx)) {
+            self.about = None;
+        }
+
         // Accept files dropped anywhere on the window.
         if let Some(path) =
             ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
@@ -472,6 +554,7 @@ impl eframe::App for App {
             }
             Some(Action::Convert) => self.start_conversion(&ctx),
             Some(Action::Save) => self.save(),
+            Some(Action::About) => self.about = Some(About::new()),
             None => {}
         }
     }
@@ -479,12 +562,16 @@ impl eframe::App for App {
 
 /// Open the window and run until it is closed.
 pub fn main() -> ExitCode {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("imgconv")
+        .with_inner_size([640.0, 520.0])
+        .with_min_inner_size([530.0, 360.0])
+        .with_drag_and_drop(true);
+    if let Ok(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("imgconv")
-            .with_inner_size([640.0, 520.0])
-            .with_min_inner_size([420.0, 360.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     match eframe::run_native(
@@ -505,7 +592,7 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::*;
     use crate::convert::{Animation, find_format};
-    use image::{Frame, ImageFormat, Rgba};
+    use image::{Frame, Rgba};
 
     /// Load an animated PNG with a one-pixel frame of each colour, without opening a
     /// window.
@@ -604,6 +691,22 @@ mod tests {
                 assert_eq!(loaded.current_preview().pixels()[0].to_array(), expected);
             }
         }
+    }
+
+    #[test]
+    fn notices_are_found_only_if_they_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(find_notices(dir.path()), None);
+
+        let path = dir.path().join(NOTICES_FILE);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(find_notices(dir.path()), Some(path));
+    }
+
+    #[test]
+    fn window_icon_decodes() {
+        let icon = window_icon().unwrap();
+        assert_eq!((icon.width, icon.height), (256, 256));
     }
 
     #[test]
