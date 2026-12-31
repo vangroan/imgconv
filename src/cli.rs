@@ -107,7 +107,8 @@ pub fn run(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
             Err(_) => ExitCode::FAILURE,
         };
     }
-    let plan = match Plan::new(cli) {
+    let inputs: Vec<_> = cli.inputs.iter().flat_map(|i| expand_input(i)).collect();
+    let plan = match Plan::new(cli, inputs.len()) {
         Ok(plan) => plan,
         Err(usage) => {
             let _ = write!(err, "{usage}");
@@ -123,8 +124,12 @@ pub fn run(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
 
     let mut written = HashSet::new();
     let mut failed = false;
-    for input in &cli.inputs {
-        match plan.convert(input, &mut written) {
+    for (input, unmatched) in &inputs {
+        let result = match unmatched {
+            Some(message) => Err(message.clone()),
+            None => plan.convert(input, &mut written),
+        };
+        match result {
             Ok(done) => {
                 if !cli.quiet {
                     for loss in done.losses {
@@ -144,6 +149,57 @@ pub fn run(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// An input path, and why it cannot be used if it is a pattern that failed to expand.
+type Input = (PathBuf, Option<String>);
+
+/// Expand `*` and `?` in an input to the matching files, sorted by name.
+///
+/// Windows shells pass wildcards on to the program. Unix shells expand them, so there
+/// a wildcard that gets this far is part of a file name.
+#[cfg(windows)]
+fn expand_input(input: &Path) -> Vec<Input> {
+    let text = input.to_string_lossy();
+    // The `?` in the prefix of an extended-length path is not a wildcard, and `glob`
+    // does not search such paths.
+    if text.starts_with(r"\\?\") || !text.contains(['*', '?']) {
+        return vec![(input.to_owned(), None)];
+    }
+    let failed = |message: String| vec![(input.to_owned(), Some(message))];
+    // Only `*` and `?` are special: take brackets literally, and `**` as `*`.
+    let mut pattern = String::new();
+    for c in text.chars() {
+        match c {
+            '[' => pattern.push_str("[[]"),
+            ']' => pattern.push_str("[]]"),
+            '*' if pattern.ends_with('*') => {}
+            _ => pattern.push(c),
+        }
+    }
+    let options = glob::MatchOptions {
+        case_sensitive: false,
+        ..Default::default()
+    };
+    let paths = match glob::glob_with(&pattern, options) {
+        Ok(paths) => paths,
+        Err(e) => return failed(format!("invalid pattern: {e}")),
+    };
+    let found: Vec<Input> = paths
+        .filter_map(|entry| match entry {
+            Ok(path) => path.is_file().then_some((path, None)),
+            Err(e) => Some((e.path().to_owned(), Some(e.error().to_string()))),
+        })
+        .collect();
+    if found.is_empty() {
+        return failed("no files match this pattern".to_owned());
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn expand_input(input: &Path) -> Vec<Input> {
+    vec![(input.to_owned(), None)]
 }
 
 fn list_formats(out: &mut impl Write) -> io::Result<()> {
@@ -201,11 +257,12 @@ fn is_dir_path(path: &Path) -> bool {
 }
 
 impl<'a> Plan<'a> {
-    fn new(cli: &'a Cli) -> Result<Self, clap::Error> {
+    /// `input_count` is the number of inputs after expanding wildcards.
+    fn new(cli: &'a Cli, input_count: usize) -> Result<Self, clap::Error> {
         let output = match &cli.output {
             None => Output::BesideInput,
             Some(path) if is_dir_path(path) => Output::Dir(path),
-            Some(_) if cli.inputs.len() > 1 => {
+            Some(_) if input_count > 1 => {
                 return Err(Cli::command().error(
                     ErrorKind::ArgumentConflict,
                     "--output must be a folder when converting several files; \
@@ -690,6 +747,124 @@ mod tests {
         assert_eq!(code, ExitCode::FAILURE);
         assert!(out.is_empty());
         assert!(err.contains("missing.png"), "{err}");
+    }
+
+    // --- wildcards ------------------------------------------------------------------
+
+    /// A folder holding a 2x2 image under each name.
+    #[cfg(windows)]
+    fn with_images(names: &[&str]) -> TempDir {
+        let dir = tempdir().unwrap();
+        for name in names {
+            RgbImage::new(2, 2).save(dir.path().join(name)).unwrap();
+        }
+        dir
+    }
+
+    /// The file names `pattern` expands to in `dir`; panics if it fails to expand.
+    #[cfg(windows)]
+    fn expanded(dir: &Path, pattern: &str) -> Vec<String> {
+        expand_input(&dir.join(pattern))
+            .into_iter()
+            .map(|(path, error)| {
+                assert_eq!(error, None, "{pattern}");
+                path.file_name().unwrap().to_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wildcards_expand_to_sorted_files() {
+        let dir = with_images(&["b.png", "a10.png", "a1.PNG", "c.bmp"]);
+        fs::create_dir(dir.path().join("folder.png")).unwrap();
+        let all = ["a1.PNG", "a10.png", "b.png"];
+        for pattern in ["*.png", "*.PNG", "**.png"] {
+            assert_eq!(expanded(dir.path(), pattern), all, "{pattern}");
+        }
+        assert_eq!(expanded(dir.path(), "?.png"), ["b.png"]);
+        assert_eq!(expanded(dir.path(), "a?.*"), ["a1.PNG"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wildcards_work_in_folder_names() {
+        let dir = tempdir().unwrap();
+        for name in ["x1", "x2", "y"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("a.png"), b"").unwrap();
+        }
+        let found = expand_input(&dir.path().join("x*/a.png"));
+        let expected = ["x1", "x2"].map(|d| (dir.path().join(d).join("a.png"), None));
+        assert_eq!(found, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn brackets_are_literal() {
+        let dir = with_images(&["a[1].png", "a[1]b.png", "a1.png"]);
+        assert_eq!(expanded(dir.path(), "a[1].png"), ["a[1].png"]);
+        assert_eq!(expanded(dir.path(), "a[1]*"), ["a[1].png", "a[1]b.png"]);
+        let (code, _, err) = run_args(&[s(&dir.path().join("a[1].png")), "-t", "bmp"]);
+        assert_eq!(code, ExitCode::SUCCESS, "{err}");
+        assert!(dir.path().join("a[1].bmp").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_length_paths_are_not_patterns() {
+        let (dir, png) = with_png();
+        let input = format!(r"\\?\{}", png.display());
+        let (code, _, err) = run_args(&[&input, "-t", "bmp"]);
+        assert_eq!(code, ExitCode::SUCCESS, "{err}");
+        assert!(dir.path().join("a.bmp").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn converts_files_matching_a_wildcard() {
+        let dir = with_images(&["b.png", "a.png"]);
+        let pattern = dir.path().join("*.png");
+        let out_arg = format!("{}/", dir.path().join("out").display());
+        let (code, out, err) = run_args(&[s(&pattern), "-t", "bmp", "-o", &out_arg]);
+        assert_eq!(code, ExitCode::SUCCESS, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with(s(&dir.path().join("a.png"))), "{out}");
+        assert!(lines[1].starts_with(s(&dir.path().join("b.png"))), "{out}");
+
+        // Several matches count as several inputs.
+        let file = dir.path().join("one.bmp");
+        let (code, _, err) = run_args(&[s(&pattern), "-o", s(&file)]);
+        assert_eq!(code, ExitCode::from(2));
+        assert!(err.contains("must be a folder"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wildcard_without_matches_is_an_error() {
+        let (dir, png) = with_png();
+        let pattern = dir.path().join("*.tga");
+        let (code, out, err) = run_args(&[s(&pattern), s(&png), "-t", "bmp"]);
+        assert_eq!(code, ExitCode::FAILURE);
+        let expected = format!(
+            "imgconv: {}: no files match this pattern\n",
+            pattern.display()
+        );
+        assert_eq!(err, expected);
+        // Other inputs are still converted.
+        assert_eq!(out.lines().count(), 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn wildcards_are_left_to_the_shell() {
+        let dir = tempdir().unwrap();
+        for name in ["*.png", "a.png"] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let input = dir.path().join("*.png");
+        assert_eq!(expand_input(&input), [(input, None)]);
     }
 
     #[test]
