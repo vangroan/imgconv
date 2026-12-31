@@ -18,7 +18,8 @@ Got a WebP you need as a PNG, or a folder of BMPs you'd like as JPEGs?
 
 ## Download
 
-Get the latest zip from [GitHub Releases](https://github.com/vangroan/imgconv/releases/latest).
+Get the latest zip from [itch.io](https://vangroan.itch.io/imgconv) or
+[GitHub Releases](https://github.com/vangroan/imgconv/releases/latest).
 Older versions are on the [releases page](https://github.com/vangroan/imgconv/releases).
 
 You need 64-bit Windows 10 or 11. There is nothing to install: unzip the folder and run
@@ -29,7 +30,7 @@ You need 64-bit Windows 10 or 11. There is nothing to install: unzip the folder 
 ### If Windows warns you
 
 The programs aren't signed, so Windows SmartScreen may say "Windows protected your PC" the
-first time you run one. If you downloaded it from the page above, click **More info**, then
+first time you run one. If you downloaded it from a page above, click **More info**, then
 **Run anyway**.
 
 ## Usage
