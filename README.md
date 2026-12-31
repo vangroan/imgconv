@@ -69,6 +69,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## Security
+
+To report a security problem privately, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
