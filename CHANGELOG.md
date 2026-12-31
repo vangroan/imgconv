@@ -11,6 +11,10 @@ Keep each entry on one line: GitHub shows line breaks in release text.
 
 ## [Unreleased]
 
+### Added
+
+- Download imgconv from [itch.io](https://vangroan.itch.io/imgconv), or install it with the itch.io app to get updates.
+
 ## [0.2.0] - 2026-12-31
 
 The first public release, for 64-bit Windows 10 and 11. Earlier versions, written in Python, were never released.

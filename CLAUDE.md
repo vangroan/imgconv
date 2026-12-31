@@ -20,7 +20,7 @@ GUI and CLI app that converts image files between formats.
 - `src/bin/imgconv-gui.rs` — `imgconv-gui` binary (GUI, no console window on Windows).
 - `build.rs` — embeds the version info and `assets/icon.ico` in the Windows executables.
 - `.cargo/config.toml` — links the C runtime statically on Windows.
-- `.github/workflows/release.yml` — builds the Windows zip and publishes it for `v*` tags.
+- `.github/workflows/release.yml` — builds the Windows zip and publishes it to GitHub and itch.io for `v*` tags.
 - `CHANGELOG.md` — user-facing changes; each version's section becomes its GitHub release text.
 - `about.toml`, `about.hbs` — `cargo about` config and template for third-party licences.
 
@@ -52,7 +52,10 @@ for new formats or features, patch for fixes. Staying on 0.x for now.
 3. Tag the merged commit and push the tag: `git tag vX.Y.Z`, then `git push origin vX.Y.Z`.
    The workflow fails if the tag and the `Cargo.toml` version differ, or if `CHANGELOG.md`
    has no section for the version. A version with a
-   suffix, such as `0.3.0-rc.1`, is published as a pre-release.
+   suffix, such as `0.3.0-rc.1`, is published as a pre-release, on GitHub only.
+4. The `itch` job then pushes the build to the `windows` channel of
+   <https://vangroan.itch.io/imgconv>. It needs the `BUTLER_API_KEY` secret in the `itch`
+   GitHub environment. If only this job fails, fix the cause and re-run it.
 
 Never move or reuse a release tag; fix a bad release with a new patch version.
 
