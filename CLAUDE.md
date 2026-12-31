@@ -21,6 +21,7 @@ GUI and CLI app that converts image files between formats.
 - `build.rs` — embeds the version info and `assets/icon.ico` in the Windows executables.
 - `.cargo/config.toml` — links the C runtime statically on Windows.
 - `.github/workflows/release.yml` — builds the Windows zip and publishes it for `v*` tags.
+- `CHANGELOG.md` — user-facing changes; each version's section becomes its GitHub release text.
 - `about.toml`, `about.hbs` — `cargo about` config and template for third-party licences.
 
 ## Commands
@@ -42,12 +43,15 @@ cargo about generate --locked --fail about.hbs -o license.html
 Versions follow SemVer and live only in `Cargo.toml`: major for a breaking CLI change, minor
 for new formats or features, patch for fixes. Staying on 0.x for now.
 
-1. Bump `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and merge to `main`.
+1. Bump `version` in `Cargo.toml` and run `cargo build` to update `Cargo.lock`. In
+   `CHANGELOG.md`, move the `Unreleased` entries to a dated section for the version and update
+   the links at the bottom. Merge to `main`.
 2. Try the build without releasing: `gh workflow run release.yml`. The zip is attached to the
    run as an artifact. Smoke test it: the GUI opens without a console, the CLI converts a few
    files including an animation, and About > Third-party notices opens.
 3. Tag the merged commit and push the tag: `git tag vX.Y.Z`, then `git push origin vX.Y.Z`.
-   The workflow fails if the tag and the `Cargo.toml` version differ. A version with a
+   The workflow fails if the tag and the `Cargo.toml` version differ, or if `CHANGELOG.md`
+   has no section for the version. A version with a
    suffix, such as `0.3.0-rc.1`, is published as a pre-release.
 
 Never move or reuse a release tag; fix a bad release with a new patch version.
@@ -64,6 +68,8 @@ standard library).
   runs them on every PR and on pushes to `main`.
 - Unit tests live in `#[cfg(test)] mod tests` at the bottom of each module. Code that needs
   a display, such as the eframe window, is not tested; pure helpers in `gui.rs` still are.
+- Every PR with a user-facing change adds a line under `Unreleased` in `CHANGELOG.md`, written
+  for users and kept on one line.
 - Keep `Cargo.lock` committed; CI builds with `--locked`.
 - Add dependencies with `cargo add` only when needed. A new dependency's licence must be in
   `about.toml`'s `accepted` list.
