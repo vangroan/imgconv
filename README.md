@@ -36,17 +36,10 @@ first time you run one. If you downloaded it from the page above, click **More i
 ```sh
 imgconv photo.png --to webp            # write photo.webp next to photo.png
 imgconv photo.png -o out/thumb.jpg     # take the format from the extension
-imgconv a.bmp b.bmp --to png -o converted/       # convert several files into a folder
+imgconv *.bmp --to png -o converted/   # convert several files into a folder
 imgconv logo.png --to gif --alpha-threshold 64   # keep more of the soft edges
 imgconv --list-formats                 # the formats imgconv can write
 imgconv --gui                          # open the GUI
-```
-
-To convert every BMP in a folder from PowerShell, use `Get-Item`, because Windows doesn't
-expand `*.bmp` for programs:
-
-```powershell
-imgconv (Get-Item *.bmp) --to png -o converted/
 ```
 
 `imgconv` never overwrites a file unless you pass `--force`. It warns on stderr
