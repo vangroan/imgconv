@@ -13,7 +13,8 @@ Got a WebP you need as a PNG, or a folder of BMPs you'd like as JPEGs?
 - **Simple window**: drag an image onto it, see a preview, pick a format and save.
 - **Command line too**: convert one file or a whole batch from a terminal or script.
 - **Careful with your files**: it never overwrites anything unless you ask it to,
-  and it tells you when a format can't keep transparency or animation.
+  and it warns you when a format can't keep an animation. The command line also warns
+  when transparency is lost.
 
 ## Download
 
